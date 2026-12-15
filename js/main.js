@@ -868,6 +868,9 @@ EM.Main = (function () {
     game.eddig = 0;
     game.realTime = 0;
     game.steps = 0;
+    // Drop the smoothed camera state: it belongs to the previous level/run,
+    // and gliding from those coordinates can show empty sky for a while.
+    game._camSmooth = null;
     game.status = "riding";
     game.paused = false;
     game.showLevelSelect = false;
