@@ -51,6 +51,25 @@ EM.Lgr = (function () {
     return c;
   }
 
+  // Global art grade: a slightly richer, more contrasted palette. Applied
+  // once per source image at load time (a per-frame canvas filter would be
+  // far too slow). Alpha is untouched, so sprite edges stay clean.
+  const GRADE_FILTER = "saturate(1.45) contrast(1.07)";
+  function grade(img) {
+    try {
+      const c = makeImg();
+      c.width = img.naturalWidth || img.width;
+      c.height = img.naturalHeight || img.height;
+      if (!c.width || !c.height) return img;
+      const g = c.getContext("2d");
+      g.filter = GRADE_FILTER;
+      g.drawImage(img, 0, 0);
+      return c;
+    } catch (e) {
+      return img;
+    }
+  }
+
   // CanvasPattern cache (per context + image). Tiling a texture with a single
   // pattern fill is dramatically faster than a nested drawImage loop.
   const _patCache = new WeakMap(); // ctx -> Map(img -> CanvasPattern)
@@ -125,7 +144,7 @@ EM.Lgr = (function () {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        const o = wrap(img);
+        const o = wrap(grade(img));
         // Only the grass tuft sprites need per-column top alpha borders
         // (render2.js grass strip placement). Computing them for every image
         // meant a synchronous getImageData readback of the whole art set,

@@ -359,6 +359,29 @@ EM.Render2 = (function () {
       drawPictures(picsByClip.s, c, s, x, y, w, h);
       c.restore();
 
+      // Contact shadow between terrain and sky: stroke the terrain outline
+      // BEFORE the ground covers it, so a soft dark rim remains outside the
+      // terrain. Cheap at bake time and a big depth cue.
+      if (solidTree.length) {
+        c.save();
+        c.lineCap = "round";
+        c.lineJoin = "round";
+        c.beginPath();
+        (function outline(tree) {
+          for (const node of tree) {
+            const vs = node.vertices;
+            c.moveTo((vs[vs.length - 1][0] - x) * s, (vs[vs.length - 1][1] - y) * s);
+            for (let i = vs.length - 2; i >= 0; i--) c.lineTo((vs[i][0] - x) * s, (vs[i][1] - y) * s);
+            c.closePath();
+            outline(node.inner);
+          }
+        })(solidTree);
+        c.strokeStyle = "rgba(0,0,0,0.28)";
+        c.lineWidth = Math.max(3, 9 * s / 48);
+        c.stroke();
+        c.restore();
+      }
+
       // solid ground: clip — compound path: viewport rect + reversed polygon
       // vertices; nonzero winding fills the terrain polygons (the rect runs
       // the other way, so it cancels inside each polygon and the ground
@@ -398,6 +421,55 @@ EM.Render2 = (function () {
         c.translate(-gw - goffsX, -gh - goffsY);
         c.scale(gscale, gscale);
         ground.repeat(c, (pw + gw * 2) / gscale, (ph + gh * 2) / gscale);
+        c.restore();
+      }
+
+      // Faux-3D bevel: light the top-facing terrain edges, shade the
+      // underside, plus a soft ambient-occlusion band along every edge.
+      // Built once per tile at bake time, so the per-frame cost is zero.
+      if (solidTree.length) {
+        const lightPath = new Path2D();
+        const darkPath = new Path2D();
+        const aoPath = new Path2D();
+        (function addEdges(tree, depth) {
+          for (const node of tree) {
+            const vs = node.vertices;
+            // Shoelace sign in canvas (y-down) coords gives the winding.
+            let area = 0;
+            for (let i = 0; i < vs.length; i++) {
+              const a = vs[i], b = vs[(i + 1) % vs.length];
+              area += a[0] * b[1] - b[0] * a[1];
+            }
+            const cw = area > 0;
+            for (let i = 0; i < vs.length; i++) {
+              const a = vs[i], b = vs[(i + 1) % vs.length];
+              const dx = b[0] - a[0], dy = b[1] - a[1];
+              if (!dx && !dy) continue;
+              const ax = (a[0] - x) * s, ay = (a[1] - y) * s;
+              const bx = (b[0] - x) * s, by = (b[1] - y) * s;
+              aoPath.moveTo(ax, ay); aoPath.lineTo(bx, by);
+              // Holes (odd containment depth) have their interior outside the
+              // terrain, so their bevel would be inverted: skip them.
+              if (depth % 2 !== 0) continue;
+              // normal pointing into the polygon interior
+              const ny = cw ? dx : -dx;
+              const p = ny > 0 ? lightPath : darkPath;
+              p.moveTo(ax, ay); p.lineTo(bx, by);
+            }
+            addEdges(node.inner, depth + 1);
+          }
+        })(solidTree, 0);
+        c.save();
+        c.lineCap = "round";
+        c.lineJoin = "round";
+        c.strokeStyle = "rgba(0,0,0,0.16)";
+        c.lineWidth = Math.max(4, 14 * s / 48);
+        c.stroke(aoPath);
+        c.strokeStyle = "rgba(255,241,206,0.42)";
+        c.lineWidth = Math.max(1.5, 3.5 * s / 48);
+        c.stroke(lightPath);
+        c.strokeStyle = "rgba(0,0,0,0.40)";
+        c.stroke(darkPath);
         c.restore();
       }
       // ground-clipped pictures
@@ -471,6 +543,22 @@ EM.Render2 = (function () {
       c.save();
       c.translate(-x * s, -y * s);
       drawPictures(picsByClip.u, c, s, x, y, w, h);
+      c.restore();
+
+      // Baked atmosphere: warm sunlight from the upper-left, cool shade in
+      // the lower-right. Defined in world space so neighbouring tiles join
+      // seamlessly; one-time per tile, no per-frame filter.
+      c.save();
+      c.globalCompositeOperation = "overlay";
+      const lg = c.createLinearGradient(
+        (minX - x) * s, (minY - y) * s,
+        (maxX - x) * s, (maxY - y) * s
+      );
+      lg.addColorStop(0, "rgba(255,196,120,0.18)");
+      lg.addColorStop(0.55, "rgba(255,224,176,0.05)");
+      lg.addColorStop(1, "rgba(40,70,160,0.16)");
+      c.fillStyle = lg;
+      c.fillRect(0, 0, pw, ph);
       c.restore();
     }
 
@@ -683,8 +771,12 @@ EM.Render2 = (function () {
       else if (obj.type === "exit") glow = getGlow(255, 190, 70);
       else if (obj.type === "killer") glow = getGlow(190, 80, 255);
       if (glow) {
-        const gs = sc * 1.5;
+        const pulse = 0.5 + 0.5 * Math.sin(frame * 0.18);
+        const base = obj.type === "exit" ? 2.6 : 1.6;
+        const gs = sc * (base + 0.4 * pulse);
+        ctx.globalAlpha = 0.45 + 0.25 * pulse;
         ctx.drawImage(glow, px - gs / 2, py - gs / 2, gs, gs);
+        ctx.globalAlpha = 1;
       }
       ctx.save();
       ctx.translate(px - sc / 2, py - sc / 2);
@@ -1280,6 +1372,69 @@ EM.Render2 = (function () {
   }
 
   // ------------------------------------------------------------------
+  // wheel dust particles (world-anchored, fixed pool, no per-frame alloc)
+  // ------------------------------------------------------------------
+  const DUST_MAX = 72;
+  const _dust = [];
+  for (let i = 0; i < DUST_MAX; i++) _dust.push({ life: 0 });
+  let _dustCursor = 0;
+  function spawnDust(x, y, vx, vy, r) {
+    const p = _dust[_dustCursor];
+    _dustCursor = (_dustCursor + 1) % DUST_MAX;
+    p.life = p.maxLife = 0.45;
+    p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.r = r;
+  }
+  function updateDust(dt) {
+    if (dt <= 0) return;
+    for (const p of _dust) {
+      if (p.life <= 0) continue;
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy -= 6 * dt;   // drifts upward (file coords are y-down)
+      p.vx *= 0.94;
+      p.vy *= 0.94;
+    }
+  }
+  function emitDust(game, dt) {
+    if (dt <= 0 || game.status !== "riding") return;
+    const m = game.motor;
+    if (!m || !m.right_wheel) return;
+    const speed = Math.hypot(m.bike.v.x, m.bike.v.y);
+    const contact = Math.max(Number(m.left_wheel.contact) || 0, Number(m.right_wheel.contact) || 0);
+    if (contact <= 0 || speed < 4) return;
+    const w = m.flipped_bike ? m.left_wheel : m.right_wheel;
+    const dir = m.bike.v.x >= 0 ? 1 : -1;
+    const n = Math.min(3, 1 + Math.floor(speed / 8));
+    for (let i = 0; i < n; i++) {
+      spawnDust(
+        w.r.x + (Math.random() - 0.5) * 0.3,
+        -w.r.y + w.radius * 0.95,
+        -dir * (1.5 + Math.random() * 2.5),
+        -(0.5 + Math.random() * 1.5),
+        0.05 + Math.random() * 0.09
+      );
+    }
+  }
+  function drawDust(ctx, game) {
+    const s = game.scale, vw = game.view.w, vh = game.view.h;
+    const cam = game.levelRenderer && game.levelRenderer._camSnap;
+    const camX = cam ? cam.x : game.cam.x;
+    const camY = cam ? cam.y : -game.cam.y;
+    for (const p of _dust) {
+      if (p.life <= 0) continue;
+      const a = Math.max(0, p.life / p.maxLife);
+      const px = (p.x - camX) * s + vw / 2;
+      const py = (p.y - camY) * s + vh / 2;
+      const r = p.r * s * (1.7 - a * 0.7);
+      ctx.fillStyle = `rgba(214,201,172,${(a * 0.30).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // ------------------------------------------------------------------
   // atmosphere & shadows (cached sprites; no per-frame filters)
   // ------------------------------------------------------------------
   let _shadowSprite = null;
@@ -1331,10 +1486,31 @@ EM.Render2 = (function () {
     const r = g.createRadialGradient(w * 0.5, h * 0.48, Math.min(w, h) * 0.32,
                                     w * 0.5, h * 0.48, Math.max(w, h) * 0.75);
     r.addColorStop(0, "rgba(0,0,0,0)");
-    r.addColorStop(0.7, "rgba(0,8,20,0.06)");
-    r.addColorStop(1, "rgba(0,8,20,0.30)");
+    r.addColorStop(0.7, "rgba(0,8,20,0.07)");
+    r.addColorStop(1, "rgba(0,8,20,0.36)");
     g.fillStyle = r;
     g.fillRect(0, 0, w, h);
+    // warm sun haze in the upper right
+    const sun = g.createRadialGradient(w * 0.78, h * 0.10, 0, w * 0.78, h * 0.10, Math.max(w, h) * 0.55);
+    sun.addColorStop(0, "rgba(255,236,190,0.16)");
+    sun.addColorStop(0.35, "rgba(255,220,160,0.06)");
+    sun.addColorStop(1, "rgba(255,220,160,0)");
+    g.fillStyle = sun;
+    g.fillRect(0, 0, w, h);
+    // soft god rays from the sun corner (baked once into the overlay)
+    g.save();
+    g.translate(w * 0.78, h * 0.08);
+    g.rotate(0.55);
+    for (let i = 0; i < 6; i++) {
+      const spread = (i - 2.5) * 26;
+      const len = Math.max(w, h) * 1.1;
+      const ray = g.createLinearGradient(0, 0, 0, len);
+      ray.addColorStop(0, "rgba(255,244,210,0.05)");
+      ray.addColorStop(1, "rgba(255,244,210,0)");
+      g.fillStyle = ray;
+      g.fillRect(spread - 12, 0, 24 + (i % 3) * 14, len);
+    }
+    g.restore();
     const l = g.createLinearGradient(0, 0, 0, h);
     l.addColorStop(0, "rgba(255,238,200,0.10)");
     l.addColorStop(0.28, "rgba(255,238,200,0)");
@@ -1347,6 +1523,13 @@ EM.Render2 = (function () {
   }
 
   function draw(ctx, game, imgs) {
+    // Effects timestep from game time (frozen while paused).
+    let dt = game._fxT === undefined ? 0 : game.eddig - game._fxT;
+    game._fxT = game.eddig;
+    if (dt < 0 || dt > 0.1) dt = 0;
+    emitDust(game, dt);
+    updateDust(dt);
+
     ctx.fillStyle = "#0b1424";
     ctx.fillRect(0, 0, game.view.w, game.view.h);
     if (!game.levelRenderer) return;
@@ -1356,6 +1539,7 @@ EM.Render2 = (function () {
     // static pixel grid so the upscale is exact and nothing shimmers.
     game.levelRenderer.blit(ctx, { x: game.cam.x, y: -game.cam.y }, game.scale, game.view.w, game.view.h);
     drawObjects(ctx, game, imgs);
+    drawDust(ctx, game);
     drawBikeShadow(ctx, game);
     drawBike(ctx, game, imgs);
     // Ghosts drawn ON TOP of the live bike so they stay visible even when
