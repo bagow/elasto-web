@@ -136,6 +136,11 @@ EM.Render2 = (function () {
       maxY = Math.max(maxY, p.y + h);
     }
 
+    // A level with no polygons yields infinite bounds; use a small empty box.
+    if (!isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY)) {
+      minX = -10; maxX = 10; minY = -10; maxY = 10;
+    }
+
     // ---- grass strip placement (levRender calcGrassPoly) ----
     const grassPics = []; // {x, y, pict}
     for (const poly of grassPolys) calcGrassPoly(48, poly);
@@ -241,7 +246,10 @@ EM.Render2 = (function () {
         cx.fillStyle = "#FF0000";
         cx.fillRect(0, 0, 1, 1);
         const px = cx.getImageData(0, 0, 1, 1).data;
-        if (px[0] === 255) return { canvas: c, ctx: cx, ci, cj, w, h };
+        if (px[0] === 255) {
+          cx.clearRect(0, 0, 1, 1); // remove the probe pixel
+          return { canvas: c, ctx: cx, ci, cj, w, h };
+        }
       } catch (e) { /* allocation failed */ }
       return null;
     }
@@ -249,6 +257,8 @@ EM.Render2 = (function () {
     function allocateTiles(sc) {
       const nCW = Math.max(1, Math.ceil((maxX - minX) * sc / CHUNK));
       const nCH = Math.max(1, Math.ceil((maxY - minY) * sc / CHUNK));
+      // Pathological bounds (corrupt levels) must not spawn millions of tiles.
+      if (nCW * nCH > 4096) return null;
       const out = [];
       for (let cj = 0; cj < nCH; cj++) {
         for (let ci = 0; ci < nCW; ci++) {
@@ -315,7 +325,8 @@ EM.Render2 = (function () {
         if (cancelled) return;
         const t0 = performance.now();
         while (done < total && performance.now() - t0 < 10) {
-          drawOneTile(tiles[done]);
+          try { drawOneTile(tiles[done]); }
+          catch (e) { console.error("level bake failed for tile", done, e); }
           done++;
         }
         onProgress(done / total);
@@ -368,23 +379,27 @@ EM.Render2 = (function () {
       })(solidTree);
       c.clip();
       const ground = imgs[level.ground] || imgs["ground"];
-      // The ground texture is a 48 px/m asset: tile it scaled by s/48 so the
-      // repeat period matches the world at any static canvas resolution
-      // (otherwise a 96 px/m canvas makes the texture pack twice as dense).
-      const gscale = s / 48;
-      const gw = Math.max(1, Math.round(ground.width * gscale));
-      const gh = Math.max(1, Math.round(ground.height * gscale));
-      // Phase anchored to the WORLD origin (minX/minY), not the tile origin —
-      // otherwise each chunk starts its own texture phase and the pattern
-      // jumps at chunk borders while riding.
-      const gpx = Math.floor(minX * s), gpy = Math.floor(minY * s);
-      const goffsX = minX >= 0 ? gpx % gw : gw - (-gpx % gw);
-      const goffsY = minY >= 0 ? gpy % gh : gh - (-gpy % gh);
-      c.save();
-      c.translate(-gw - goffsX, -gh - goffsY);
-      c.scale(gscale, gscale);
-      ground.repeat(c, (pw + gw * 2) / gscale, (ph + gh * 2) / gscale);
-      c.restore();
+      // No solid polygons (empty/corrupt level): leave the sky visible
+      // instead of flooding the whole tile with the ground texture.
+      if (solidTree.length > 0) {
+        // The ground texture is a 48 px/m asset: tile it scaled by s/48 so the
+        // repeat period matches the world at any static canvas resolution
+        // (otherwise a 96 px/m canvas makes the texture pack twice as dense).
+        const gscale = s / 48;
+        const gw = Math.max(1, Math.round(ground.width * gscale));
+        const gh = Math.max(1, Math.round(ground.height * gscale));
+        // Phase anchored to the WORLD origin (minX/minY), not the tile origin —
+        // otherwise each chunk starts its own texture phase and the pattern
+        // jumps at chunk borders while riding.
+        const gpx = Math.floor(minX * s), gpy = Math.floor(minY * s);
+        const goffsX = minX >= 0 ? gpx % gw : gw - (-gpx % gw);
+        const goffsY = minY >= 0 ? gpy % gh : gh - (-gpy % gh);
+        c.save();
+        c.translate(-gw - goffsX, -gh - goffsY);
+        c.scale(gscale, gscale);
+        ground.repeat(c, (pw + gw * 2) / gscale, (ph + gh * 2) / gscale);
+        c.restore();
+      }
       // ground-clipped pictures
       c.save();
       c.translate(-x * s, -y * s);
