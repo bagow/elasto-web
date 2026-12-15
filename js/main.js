@@ -382,7 +382,9 @@ EM.Main = (function () {
       game._ghostData = null;
       reset(game);
       game.imgs = game._art.imgs;
+      const oldRenderer = game.levelRenderer;
       game.levelRenderer = new EM.Render2.LevelRenderer(lev, game._art.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
+      if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
       game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
       return lev.name;
     } catch (e) { console.warn("loadLevelByUrl failed:", url, e); return null; }
@@ -397,6 +399,8 @@ EM.Main = (function () {
       console.warn("switchLevel: art not loaded yet");
       return null;
     }
+    // A superseded bake keeps burning CPU/memory otherwise (spamming N/P).
+    if (game.levelRenderer && game.levelRenderer.cancel) game.levelRenderer.cancel();
     const gen = ++_levelLoadGen;
     game.loading = true;
     game.loadProgress = 0;
@@ -431,6 +435,7 @@ EM.Main = (function () {
       reset(game); // recreates motor, places at start, clears input/status
       trackLevelStart();
       game.imgs = game._art.imgs;
+      const oldRenderer = game.levelRenderer;
       game.levelRenderer = new EM.Render2.LevelRenderer(
         lev,
         game._art.imgs,
@@ -440,6 +445,7 @@ EM.Main = (function () {
         undefined,
         (p) => { if (gen === _levelLoadGen) game.loadProgress = p; }
       );
+      if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
       await game.levelRenderer.ready;
       if (gen !== _levelLoadGen) return null; // superseded while rendering
       game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
@@ -792,7 +798,9 @@ EM.Main = (function () {
         reset(game);
         game.imgs = game._art ? game._art.imgs : null;
         if (game.imgs) {
+          const oldRenderer = game.levelRenderer;
           game.levelRenderer = new EM.Render2.LevelRenderer(tut, game.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
+          if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
         }
         game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
       }
@@ -1282,7 +1290,7 @@ EM.Main = (function () {
           }
         }
       }
-      const d = parseInt(e.key, 10);
+      const d = /^\d$/.test(e.key) ? parseInt(e.key, 10) : 0;
       if (d >= 1 && d <= LEVELS.length) {
         EM.Main.switchLevel(game, d - 1);
       }
@@ -1525,16 +1533,18 @@ EM.Main = (function () {
       // load level names from static JSON (single fast fetch)
       loadLevelNamesJson();
       loadWrTimesJson();
-      // preload WR times from .rec files
+      // preload WR times from .rec files (parallel: the table needs all of
+      // them, and sequential fetches took seconds on a cold cache)
       (async () => {
-        const wrTimes = {};
-        for (let i = 0; i < LEVELS.length; i++) {
+        const entries = await Promise.all(LEVELS.map(async (url, i) => {
           const recNum = String(i + 1).padStart(2, "0");
           try {
             const rd = await EM.Recorder.loadRec(`rec/${recNum}mopo.rec`);
-            wrTimes[recNum] = { duration: EM.Recorder.duration(rd), name: rd.level || '' };
-          } catch (e) {}
-        }
+            return [recNum, { duration: EM.Recorder.duration(rd), name: rd.level || '' }];
+          } catch (e) { return null; }
+        }));
+        const wrTimes = {};
+        for (const e of entries) if (e) wrTimes[e[0]] = e[1];
         game._wrTimes = wrTimes;
       })();
     } catch (e) {
@@ -1548,17 +1558,11 @@ EM.Main = (function () {
     let frames = 0;
     let fpsT = 0;
 
-    function frame(now) {
-      requestAnimationFrame(frame);
-      let dt = (now - last) / 1000;
-      last = now;
-      if (dt > 0.1) dt = 0.1;
-
-      // UI overlays (menu, level lists) are drawn on the internal 1280x960
-      // canvas, which CSS scales down to fit smaller windows (e.g. laptops).
-      // Compensate so overlay text stays a readable size in CSS pixels:
-      // uiScale = 1/cssScale, clamped to [1, 1.8].
-      if (game.uiScale === undefined) game.uiScale = 1;
+    // UI overlays (menu, level lists) are drawn on the internal 1280x960
+    // canvas, which CSS scales down to fit smaller windows (e.g. laptops).
+    // Compensate so overlay text stays a readable size in CSS pixels:
+    // uiScale = 1/cssScale, clamped to [1, 1.8]. Recomputed on resize only.
+    function updateUiScale() {
       try {
         const cssW = canvas.getBoundingClientRect().width;
         if (cssW > 0) {
@@ -1566,6 +1570,15 @@ EM.Main = (function () {
           game.uiScale = Math.min(1.8, Math.max(1, 1 / cssScale));
         }
       } catch (e) { /* keep previous uiScale */ }
+    }
+    updateUiScale();
+    window.addEventListener("resize", updateUiScale);
+
+    function frame(now) {
+      requestAnimationFrame(frame);
+      let dt = (now - last) / 1000;
+      last = now;
+      if (dt > 0.1) dt = 0.1;
 
       // menu: render menu, skip physics
       if (game.showMenu) {
@@ -1623,8 +1636,11 @@ EM.Main = (function () {
         game._playTimeAcc = (game._playTimeAcc || 0) + dt;
         if (game._playTimeAcc >= 5) { trackPlayTime(game._playTimeAcc); game._playTimeAcc = 0; }
       }
-      // Match original DOS game speed
-      dt *= 0.4368;
+      // Match original DOS game speed for live riding. Replays are stored at
+      // their true frame rate (30 fps of game time), so they advance in real
+      // time instead of being slowed down by the game-speed factor.
+      const wallDt = dt;
+      if (game.status !== "replaying") dt *= 0.4368;
       acc += dt;
 
       // rewind countdown: freeze physics for 1 second (wall clock)
@@ -1638,7 +1654,7 @@ EM.Main = (function () {
         }
       }
 
-      const maxSteps = 12;
+      const maxSteps = game.status === "replaying" ? 40 : 12;
       let n = 0;
       while (acc >= PHYS_DT && n < maxSteps) {
         applyScript(game);
@@ -1652,9 +1668,8 @@ EM.Main = (function () {
       }
       if (n >= maxSteps) acc = 0;
       frames++;
-      // NOTE: dt was scaled by 0.4368 above for the physics accumulator; the
-      // FPS counter must use real wall dt, so add the scale back.
-      fpsT += dt / 0.4368;
+      // FPS must use real wall time, not the game-speed-scaled dt.
+      fpsT += wallDt;
       if (fpsT >= 0.5) {
         game.fps = Math.round(frames / fpsT);
         frames = 0;

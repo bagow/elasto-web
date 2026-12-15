@@ -4,7 +4,14 @@ A faithful, dependency-free reconstruction of the classic **Elasto Mania** that 
 entirely in the browser. No build step, no server-side code — open `index.html` (or the
 GitHub Pages URL) and ride.
 
-**▶ [Play it now](https://spryt.github.io/elma-web/)**
+**▶ [Play it now](https://bagow.github.io/elasto-web/)**
+
+> Fork note: this is the `bagow/elasto-web` fork, published at
+> <https://bagow.github.io/elasto-web/>. To publish your own copy, either
+> enable *Settings → Pages → Deploy from a branch* (`main`, `/` root), or use
+> the bundled workflow `.github/workflows/pages.yml` (*Settings → Pages →
+> Source: GitHub Actions*), which deploys on every push to `main`. All asset
+> paths are relative, so the game works from any repository subpath.
 
 ## What's different from the original
 

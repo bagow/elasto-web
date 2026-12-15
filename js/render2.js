@@ -11,6 +11,34 @@ EM.Render2 = (function () {
   // Per-frame name cleaning is wasteful; compile the patterns once.
   const RE_OLP_PREFIX = /^OLP#\d+\s*/i;
   const RE_LEADNUM = /^\d+[\s:._-]+\s*/;
+  const RE_SKY_WALL = /brick|stone/i;
+  const RE_SKY_GROUND = /^(ground|brick|stone\d*)$/i;
+
+  const mod = (v, m) => ((v % m) + m) % m;
+
+  // CanvasPattern cache (per context + image) for tiled textures.
+  const _patCache = new WeakMap(); // ctx -> Map(img -> CanvasPattern)
+  function getPattern(ctx, img) {
+    let m = _patCache.get(ctx);
+    if (!m) { m = new Map(); _patCache.set(ctx, m); }
+    let p = m.get(img);
+    if (!p) { p = ctx.createPattern(img, "repeat"); m.set(img, p); }
+    return p;
+  }
+
+  // Wall-material skies are drawn dimmed so the gameplay layer stays readable.
+  // Pre-tint once instead of running a canvas filter over the whole sky every
+  // frame (canvas filters are very expensive).
+  function tintedSky(sky) {
+    if (sky._tinted) return sky._tinted;
+    const c = document.createElement("canvas");
+    c.width = sky.width; c.height = sky.height;
+    const cx = c.getContext("2d");
+    cx.filter = "saturate(0.35) brightness(1.1)";
+    cx.drawImage(sky.img, 0, 0);
+    sky._tinted = c;
+    return c;
+  }
 
   // ------------------------------------------------------------------
   // polygon containment tree (for correct ground fill with holes)
@@ -112,6 +140,15 @@ EM.Render2 = (function () {
     const grassPics = []; // {x, y, pict}
     for (const poly of grassPolys) calcGrassPoly(48, poly);
 
+    // Pictures sorted once per clipping group (paint order: higher distance =
+    // further back first; equal distance: higher .lev index first).
+    const picsByClip = { s: [], g: [], u: [] };
+    for (const clip of ["s", "g", "u"]) {
+      picsByClip[clip] = level.pics
+        .filter((p) => p.clip === clip)
+        .sort((a, b) => (b.dist - a.dist) || (b.num - a.num));
+    }
+
     function calcGrassPoly(scale, poly) {
       let minX = Infinity, maxX = -Infinity, minXi, maxXi;
       for (let z = 0; z < poly.length; z++) {
@@ -161,47 +198,41 @@ EM.Render2 = (function () {
     }
 
     // ---- static level canvas ----
-    // Always render at 96 px/m (1-px camera steps, smooth scroll, consistent
-    // texture scale across all levels). Giant levels that the browser can't
-    // allocate at 96 px/m fall back to 48 px/m via the allocation probe below.
-    let target = renderScale || 96;
-    const SCALES = [];
-    for (let d = 1; d <= 8; d++) if (target % d === 0) SCALES.push(target / d);
-    let scale = SCALES[0];
-
-    // Build the static layer at `scale` and VERIFY the canvas actually got
-    // its backing store — oversized canvases fail SILENTLY in some browsers:
-    // the width/height assignment is ignored and the canvas keeps its old
-    // size, so a getImageData probe on the stale small canvas would lie.
-    // Use a fresh canvas per attempt and check the dimensions actually took.
-    function buildStaticCanvas() {
-      const w = Math.max(1, Math.ceil((maxX - minX) * scale));
-      const h = Math.max(1, Math.ceil((maxY - minY) * scale));
-      const c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      if (c.width !== w || c.height !== h) return null; // allocation refused
-      const cx = c.getContext("2d");
-      try {
-        cx.fillStyle = "#FF0000";
-        cx.fillRect(0, 0, 1, 1);
-        const px = cx.getImageData(0, 0, 1, 1).data;
-        if (px[0] === 255) return { canvas: c, ctx: cx };
-      } catch (e) { /* allocation failed */ }
-      return null;
+    // The static layer is baked at the finest scale (divisor of the screen
+    // scale, so the upscale stays an exact integer ratio) whose backing store
+    // fits a memory budget. 96 px/m is 1:1 on screen and is kept for every
+    // normal level; only pathological community levels are baked coarser.
+    const MAX_STATIC_BYTES = 512 * 1024 * 1024; // upper bound incl. tile padding
+    const BASE_SCALE = renderScale || 96;
+    // Static layer tiles: Chrome draws from canvases > ~6 Mpx at ~4 ms per
+    // blit (30x slower than small canvases), so the layer is split into
+    // CHUNK-sized tiles and blit() draws only the visible ones.
+    const CHUNK = 2048;
+    const scaleCandidates = [];
+    for (const d of [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 96]) {
+      const cand = BASE_SCALE / d;
+      if (cand >= 1 && Number.isInteger(cand)) scaleCandidates.push(cand);
     }
+    if (scaleCandidates.length === 0) scaleCandidates.push(96);
+    let scale = scaleCandidates[scaleCandidates.length - 1];
+    for (const cand of scaleCandidates) {
+      const w = Math.ceil((maxX - minX) * cand);
+      const h = Math.ceil((maxY - minY) * cand);
+      const tilesX = Math.max(1, Math.ceil(w / CHUNK));
+      const tilesY = Math.max(1, Math.ceil(h / CHUNK));
+      if (tilesX * tilesY * CHUNK * CHUNK * 4 <= MAX_STATIC_BYTES) { scale = cand; break; }
+    }
+    let scaleIdx = scaleCandidates.indexOf(scale);
 
     // Chrome draws from canvases > ~6 Mpx at ~4 ms per blit (30x slower than
     // small canvases). To keep per-frame blit fast on every level, the static
     // layer is split into CHUNK-sized tiles; blit() draws only the visible
     // tiles, each a fast small-canvas copy.
-    const CHUNK = 2048;
-    const cw = Math.max(1, Math.ceil((maxX - minX) * scale / CHUNK));
-    const ch = Math.max(1, Math.ceil((maxY - minY) * scale / CHUNK));
-    const tiles = [];
-    let built = null;
-    function buildTile(ci, cj) {
-      const w = Math.min(CHUNK, Math.ceil((maxX - minX) * scale) - ci * CHUNK);
-      const h = Math.min(CHUNK, Math.ceil((maxY - minY) * scale) - cj * CHUNK);
+    let cw = 0, ch = 0, tiles = [];
+
+    function buildTile(ci, cj, sc) {
+      const w = Math.min(CHUNK, Math.ceil((maxX - minX) * sc) - ci * CHUNK);
+      const h = Math.min(CHUNK, Math.ceil((maxY - minY) * sc) - cj * CHUNK);
       const c = document.createElement("canvas");
       c.width = Math.max(1, w); c.height = Math.max(1, h);
       if (c.width !== Math.max(1, w) || c.height !== Math.max(1, h)) return null;
@@ -214,62 +245,90 @@ EM.Render2 = (function () {
       } catch (e) { /* allocation failed */ }
       return null;
     }
-    let allocOk = true;
-    for (let cj = 0; cj < ch; cj++) {
-      for (let ci = 0; ci < cw; ci++) {
-        const t = buildTile(ci, cj);
-        if (!t) { allocOk = false; break; }
-        tiles.push(t);
+
+    function allocateTiles(sc) {
+      const nCW = Math.max(1, Math.ceil((maxX - minX) * sc / CHUNK));
+      const nCH = Math.max(1, Math.ceil((maxY - minY) * sc / CHUNK));
+      const out = [];
+      for (let cj = 0; cj < nCH; cj++) {
+        for (let ci = 0; ci < nCW; ci++) {
+          const t = buildTile(ci, cj, sc);
+          if (!t) {
+            // Release the partially allocated grid before retrying coarser.
+            for (const o of out) { o.canvas.width = 0; o.canvas.height = 0; }
+            return null;
+          }
+          out.push(t);
+        }
       }
-      if (!allocOk) break;
+      cw = nCW; ch = nCH;
+      return out;
     }
-    if (!allocOk && tiles.length === 0) {
-      // fall back to a single smaller canvas
-      console.error("could not allocate static level tiles");
+
+    // Oversized canvases fail SILENTLY in some browsers (the width/height
+    // assignment is ignored), so every tile is probed above; on failure step
+    // down to the next coarser scale and rebuild the grid.
+    for (;;) {
+      const allocated = allocateTiles(scale);
+      if (allocated) { tiles = allocated; break; }
+      if (scaleIdx >= scaleCandidates.length - 1) {
+        console.error("could not allocate static level tiles");
+        break;
+      }
+      scaleIdx++;
+      scale = scaleCandidates[scaleIdx];
     }
-    const canvas = null; // tiles used instead
 
     // Render every tile: drawStatic fills each tile's canvas with the
     // static level content (ground, grass, pictures) in that tile's region.
-    // This is the dominant cost of level loading, so it runs ASYNC in small
-    // batches: each batch yields to the event loop, letting the loading
-    // screen repaint (and the progress bar advance) between batches.
-    // Large levels (several dozen 2048px tiles) would otherwise freeze the
-    // main thread for seconds with a static "Loading..." and no progress.
-    const ctx = null;
+    // This is the dominant cost of level loading, so in the async path it
+    // runs in ~10 ms time slices with a rAF yield between them: the loading
+    // screen repaints and the progress bar advances, and a superseded load
+    // can be cancelled instead of baking to completion.
     let done = 0;
     const total = tiles.length;
-    if (onProgress) {
-      // async path: small batches, yield between them (loading bar animates)
-      const BATCH = 1;
-      const renderAll = () => new Promise((resolve) => {
-        function renderBatch() {
-          const end = Math.min(done + BATCH, total);
-          for (; done < end; done++) {
-            const t = tiles[done];
-            const tx = minX + t.ci * CHUNK / scale;
-            const ty = minY + t.cj * CHUNK / scale;
-            drawStatic(t.ctx, tx, ty, t.w / scale, t.h / scale, scale);
-          }
-          if (onProgress) onProgress(done / total);
-          if (done < total) {
-            // yield to the event loop so the loading screen can repaint
-            setTimeout(renderBatch, 0);
-          } else {
-            resolve();
-          }
+    let cancelled = false;
+
+    function cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      renderReady();
+    }
+
+    // Release the baked tiles (called when a renderer is replaced).
+    function dispose() {
+      cancelled = true;
+      renderReady();
+      for (const t of tiles) { t.canvas.width = 0; t.canvas.height = 0; }
+      tiles.length = 0;
+      cw = ch = 0;
+    }
+
+    function drawOneTile(t) {
+      const tx = minX + t.ci * CHUNK / scale;
+      const ty = minY + t.cj * CHUNK / scale;
+      drawStatic(t.ctx, tx, ty, t.w / scale, t.h / scale, scale);
+    }
+
+    if (onProgress && total > 0) {
+      const renderBatch = () => {
+        if (cancelled) return;
+        const t0 = performance.now();
+        while (done < total && performance.now() - t0 < 10) {
+          drawOneTile(tiles[done]);
+          done++;
         }
-        renderBatch();
-      });
-      renderAll().then(() => renderReady());
+        onProgress(done / total);
+        if (done < total) {
+          // rAF pauses in hidden tabs; a timeout keeps the bake progressing.
+          if (document.hidden) setTimeout(renderBatch, 0);
+          else requestAnimationFrame(renderBatch);
+        } else renderReady();
+      };
+      requestAnimationFrame(renderBatch);
     } else {
       // sync path (boot/tutorial): unchanged behavior, no reentrancy issues
-      for (; done < total; done++) {
-        const t = tiles[done];
-        const tx = minX + t.ci * CHUNK / scale;
-        const ty = minY + t.cj * CHUNK / scale;
-        drawStatic(t.ctx, tx, ty, t.w / scale, t.h / scale, scale);
-      }
+      for (; done < total; done++) drawOneTile(tiles[done]);
       renderReady();
     }
 
@@ -286,7 +345,7 @@ EM.Render2 = (function () {
       // overlap (a wall tile behind a ledge must not punch through).
       c.save();
       c.translate(-x * s, -y * s);
-      drawPictures(level.pics, c, s, "s", x, y, w, h);
+      drawPictures(picsByClip.s, c, s, x, y, w, h);
       c.restore();
 
       // solid ground: clip — compound path: viewport rect + reversed polygon
@@ -329,7 +388,7 @@ EM.Render2 = (function () {
       // ground-clipped pictures
       c.save();
       c.translate(-x * s, -y * s);
-      drawPictures(level.pics, c, s, "g", x, y, w, h);
+      drawPictures(picsByClip.g, c, s, x, y, w, h);
       c.restore();
 
       // ---- grass (ported from elma-imager levRender.js) ----
@@ -342,11 +401,18 @@ EM.Render2 = (function () {
       // ~half-a-wheel-thick grass strip on every level, respecting the
       // ground/island boundaries. The tuft sprites themselves are drawn on top.
       const grass = imgs["qgrass"];
-      if (grass && grassPics.length) {
+      // Bake-time cull: only tufts whose silhouette can touch this tile.
+      const tufts = [];
+      for (const gp of grassPics) {
+        if (gp.x > x + w || gp.x + gp.pict.width / 48 < x ||
+            gp.y - 0.5 > y + h || gp.y + gp.pict.height / 48 < y) continue;
+        tufts.push(gp);
+      }
+      if (grass && tufts.length) {
         c.save();
         // clip = union of tuft silhouettes (top edge follows the per-column alpha)
         c.beginPath();
-        for (const gp of grassPics) {
+        for (const gp of tufts) {
           const b = gp.pict.borders;
           const gx = gp.x * s - x * s, gy = gp.y * s - y * s;
           const pw = gp.pict.width, ph = gp.pict.height;
@@ -376,7 +442,7 @@ EM.Render2 = (function () {
         c.restore();
       }
       // tuft sprites along the top edge of each grass polygon
-      for (const gp of grassPics) {
+      for (const gp of tufts) {
         c.save();
         c.translate(gp.x * s - x * s, gp.y * s - y * s);
         c.scale(s / 48, s / 48);
@@ -389,22 +455,21 @@ EM.Render2 = (function () {
       // unclipped pictures
       c.save();
       c.translate(-x * s, -y * s);
-      drawPictures(level.pics, c, s, "u", x, y, w, h);
+      drawPictures(picsByClip.u, c, s, x, y, w, h);
       c.restore();
     }
 
-    // draw pictures with the given clipping into a context already in *scale space
-    function drawPictures(pics, c, s, clipping, x, y, w, h) {
-      // Paint order (matches elma-imager levRender.js:279-281 and recplay
-      // levRender.ts:322, both derived from the original): higher distance =
-      // further back painted first; within equal distance, HIGHER .lev index
-      // painted first so earlier entries end up on top.
-      const sorted = pics
-        .filter((p) => p.clip === clipping)
-        .sort((a, b) => (b.dist - a.dist) || (b.num - a.num));
-      for (const pic of sorted) {
+    // draw pictures of one clipping group into a context already in *scale space.
+    // `pics` is pre-sorted once per LevelRenderer; each picture is culled
+    // against the tile rect (x,y,w,h in file coords) before any path work.
+    function drawPictures(pics, c, s, x, y, w, h) {
+      const inTile = (pic, iw, ih) =>
+        pic.x + iw / 48 >= x - 1 && pic.x <= x + w + 1 &&
+        pic.y + ih / 48 >= y - 1 && pic.y <= y + h + 1;
+      for (const pic of pics) {
         let img = pic.picture && imgs[pic.picture];
         if (img && img.drawAt) {
+          if (!inTile(pic, img.width, img.height)) continue;
           c.save();
           c.translate(pic.x * s, pic.y * s);
           c.scale(s / 48, s / 48);
@@ -415,6 +480,7 @@ EM.Render2 = (function () {
         img = pic.texture && imgs[pic.texture];
         const mask = pic.mask && imgs[pic.mask];
         if (img && img.drawAt && mask && mask.width) {
+          if (!inTile(pic, mask.width, mask.height)) continue;
           // Masked texture fill. The texture is a 48 px/m asset: tile it
           // scaled by s/48 (like the ground). The phase is anchored to the
           // GLOBAL world pixel grid, exactly like the original engine
@@ -460,11 +526,9 @@ EM.Render2 = (function () {
       // on terrain borders while riding. The bike/objects use the same
       // snapped camera, so nothing slides relative to the ground.
       const snap = scale;
-      const camSnap = {
-        x: Math.round(camF.x * snap) / snap,
-        y: Math.round(camF.y * snap) / snap,
-      };
-      this._camSnap = camSnap;
+      const camSnap = this._camSnap || (this._camSnap = { x: 0, y: 0 });
+      camSnap.x = Math.round(camF.x * snap) / snap;
+      camSnap.y = Math.round(camF.y * snap) / snap;
 
       // view in file coords: top-left (vx, vy), size (vw, vh); file y-down
       const vw = w / s, vh = h / s;
@@ -482,22 +546,26 @@ EM.Render2 = (function () {
         // out twice as small/dense as the real game. A real sky picture
         // (sky.png etc.) is a full-screen backdrop and is drawn 1:1.
         const tw = sky.img.width, th = sky.img.height;
-        const isGroundLike = /^(ground|brick|stone\d*)$/i.test(level.sky);
-        const sMul = isGroundLike ? scale / 48 : 1;
+        const isGroundLike = RE_SKY_GROUND.test(level.sky);
+        // Screen-space size: 48 px/m materials are drawn twice as large at 96.
+        const sMul = isGroundLike ? s / 48 : 1;
         const stw = tw * sMul, sth = th * sMul;
-        const mod = (v, m) => ((v % m) + m) % m;
-        // world-anchored phase: left/top of the view in static px, mod tile
-        const offsX = mod(Math.round(vx * scale), stw);
-        const offsY = mod(Math.round(vy * scale), sth);
-        const isBrick = /brick|stone/i.test(level.sky);
-        if (isBrick) { ctx.save(); ctx.filter = "saturate(0.35) brightness(1.1)"; }
-        for (let ty = -offsY; ty < h; ty += sth) {
-          for (let tx = -offsX; tx < w; tx += stw) {
-            if (sMul === 1) ctx.drawImage(sky.img, tx, ty);
-            else ctx.drawImage(sky.img, 0, 0, tw, th, tx, ty, stw, sth);
-          }
+        // world-anchored phase: left/top of the view in screen px, mod tile
+        const offsX = mod(Math.round(vx * s), stw);
+        const offsY = mod(Math.round(vy * s), sth);
+        // Wall-material skies are dimmed once, not filter-rendered per frame.
+        const src = RE_SKY_WALL.test(level.sky) ? tintedSky(sky) : sky.img;
+        const pat = getPattern(ctx, src);
+        if (pat) {
+          ctx.save();
+          // Pattern origin at the same device position as the original tile
+          // loop (image pixel 0 at -offs), so the sky stays world-anchored.
+          ctx.translate(-offsX, -offsY);
+          if (sMul !== 1) ctx.scale(sMul, sMul);
+          ctx.fillStyle = pat;
+          ctx.fillRect(offsX / sMul, offsY / sMul, w / sMul, h / sMul);
+          ctx.restore();
         }
-        if (isBrick) ctx.restore();
       }
 
       // Static level content (ground, grass, ground/unclipped/sky pictures).
@@ -539,7 +607,6 @@ EM.Render2 = (function () {
           const dx = (sx0 - viewLeft) * s / scale;
           const dy = (sy0 - viewTop) * s / scale;
           const dw = sw * s / scale, dh = sh * s / scale;
-          if (window.__BL) console.log("BL", JSON.stringify({ sxs, sys, sw, sh, dx, dy, dw, dh }));
           ctx.drawImage(t.canvas, sxs, sys, sw, sh, dx, dy, dw, dh);
         }
       }
@@ -547,6 +614,8 @@ EM.Render2 = (function () {
 
     return {
       blit,
+      cancel,
+      dispose,
       bounds: { minX, minY, maxX, maxY },
       _canvas: tiles.length ? tiles[0].canvas : null,
       _staticScale: scale,
@@ -558,17 +627,53 @@ EM.Render2 = (function () {
   // ------------------------------------------------------------------
   // objects (apple / exit / killer), animated
   // ------------------------------------------------------------------
+  // Cached soft radial glow sprites (one tiny canvas per color).
+  const _glowCache = new Map();
+  function getGlow(r, g, b) {
+    const key = r + "," + g + "," + b;
+    let c = _glowCache.get(key);
+    if (c) return c;
+    c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const g2 = c.getContext("2d");
+    const grad = g2.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, `rgba(${r},${g},${b},0.55)`);
+    grad.addColorStop(0.45, `rgba(${r},${g},${b},0.18)`);
+    grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    g2.fillStyle = grad;
+    g2.fillRect(0, 0, 64, 64);
+    _glowCache.set(key, c);
+    return c;
+  }
+
   function drawObjects(ctx, game, imgs) {
     const frame = Math.floor(game.eddig * 70);
+    const s = game.scale;
+    const vw = game.view.w, vh = game.view.h;
+    const cam = game.levelRenderer && game.levelRenderer._camSnap;
+    const camX = cam ? cam.x : game.cam.x;
+    const camY = cam ? cam.y : -game.cam.y;
+    const halfW = vw / (2 * s) + 1, halfH = vh / (2 * s) + 1;
+    const sc = s * 40 / 48;
     for (const obj of game.level.objects) {
       if (!obj.active) continue;
       if (obj.type === "start") continue;
-      const p = fileToScreen(game, { x: obj.x, y: obj.y });
+      // viewport cull (sprite spans ±sc/2 px ≈ ±0.42 m around the object)
+      if (obj.x < camX - halfW || obj.x > camX + halfW ||
+          obj.y < camY - halfH || obj.y > camY + halfH) continue;
+      const px = (obj.x - camX) * s + vw / 2;
+      const py = (obj.y - camY) * s + vh / 2;
+      let glow = null;
+      if (obj.type === "apple") glow = getGlow(255, 76, 48);
+      else if (obj.type === "exit") glow = getGlow(255, 190, 70);
+      else if (obj.type === "killer") glow = getGlow(190, 80, 255);
+      if (glow) {
+        const gs = sc * 1.5;
+        ctx.drawImage(glow, px - gs / 2, py - gs / 2, gs, gs);
+      }
       ctx.save();
-      ctx.translate(p.x, p.y);
-      const sc = game.scale * 40 / 48;
+      ctx.translate(px - sc / 2, py - sc / 2);
       ctx.scale(sc, sc);
-      ctx.translate(-0.5, -0.5);
       if (obj.type === "apple") {
         const img = obj.anim ? imgs["qfood2"] : imgs["qfood1"];
         const of = obj.anim ? 51 : 34;
@@ -596,8 +701,8 @@ EM.Render2 = (function () {
     c.restore();
   }
 
-  function drawBike(ctx, game, imgs) {
-    const m = game.motor;
+  function drawBike(ctx, game, imgs, motor) {
+    const m = motor || game.motor;
     const frame = Math.floor(game.eddig * 70);
     const scale = game.scale;
 
@@ -819,64 +924,53 @@ EM.Render2 = (function () {
   }
 
   // ------------------------------------------------------------------
-  // ghost bike — simplified semi-transparent silhouette from replay data
+  // ghost bike — semi-transparent bike from replay data
   // ------------------------------------------------------------------
-  // ghost bike — draw a ghost from replay data with given color tint
-  // ------------------------------------------------------------------
-  function drawGhostBike(ctx, game, ghostData, alpha, tint) {
+  // Scratch motor reused by ghost drawing: a ghost only needs the pose
+  // fields drawBike reads, and rebuilding the nested object every frame was
+  // pure garbage.
+  const _ghostMotor = {
+    bike: { r: { x: 0, y: 0 }, rotation: 0, v: { x: 0, y: 0 }, angular_velocity: 0, radius: 0.3, mass: 200, inertia: 60.5, contact: 0 },
+    left_wheel: { r: { x: 0, y: 0 }, rotation: 0, v: { x: 0, y: 0 }, angular_velocity: 0, radius: 0.4, mass: 10, inertia: 0.32, contact: 0 },
+    right_wheel: { r: { x: 0, y: 0 }, rotation: 0, v: { x: 0, y: 0 }, angular_velocity: 0, radius: 0.4, mass: 10, inertia: 0.32, contact: 0 },
+    head_r: { x: 0, y: 0 },
+    body_r: { x: 0, y: 0 },
+    flipped_bike: 0,
+    last_volt_time: -100,
+    last_volt_side: 1,
+    last_turn_time: -100,
+  };
+
+  function drawGhostBike(ctx, game, ghostData, alpha) {
     if (!ghostData) return;
     const pose = EM.Recorder.interpolate(ghostData, game.eddig);
     if (!pose) return;
 
-    const savedMotor = game.motor;
-    const flipped = (pose.flags & 2) ? 1 : 0;
-    game.motor = {
-      bike: {
-        r: { x: pose.bx, y: pose.by },
-        rotation: pose.rot,
-        v: { x: 0, y: 0 },
-        angular_velocity: 0,
-        radius: 0.3, mass: 200, inertia: 60.5, contact: 0,
-      },
-      left_wheel: {
-        r: { x: pose.bx + pose.lx, y: pose.by + pose.ly },
-        rotation: pose.wL,
-        v: { x: 0, y: 0 },
-        angular_velocity: 0,
-        radius: 0.4, mass: 10, inertia: 0.32, contact: 0,
-      },
-      right_wheel: {
-        r: { x: pose.bx + pose.rx, y: pose.by + pose.ry },
-        rotation: pose.wR,
-        v: { x: 0, y: 0 },
-        angular_velocity: 0,
-        radius: 0.4, mass: 10, inertia: 0.32, contact: 0,
-      },
-      head_r: { x: pose.bx + pose.hx, y: pose.by + pose.hy },
-      flipped_bike: flipped,
-      body_r: { x: pose.bx + pose.bodyX, y: pose.by + pose.bodyY },
-      last_volt_time: -100,
-      last_volt_side: 1,
-      last_turn_time: -100,
-    };
+    const gm = _ghostMotor;
+    gm.bike.r.x = pose.bx; gm.bike.r.y = pose.by;
+    gm.bike.rotation = pose.rot;
+    gm.left_wheel.r.x = pose.bx + pose.lx; gm.left_wheel.r.y = pose.by + pose.ly;
+    gm.left_wheel.rotation = pose.wL;
+    gm.right_wheel.r.x = pose.bx + pose.rx; gm.right_wheel.r.y = pose.by + pose.ry;
+    gm.right_wheel.rotation = pose.wR;
+    gm.head_r.x = pose.bx + pose.hx; gm.head_r.y = pose.by + pose.hy;
+    gm.body_r.x = pose.bx + pose.bodyX; gm.body_r.y = pose.by + pose.bodyY;
+    gm.flipped_bike = (pose.flags & 2) ? 1 : 0;
 
     ctx.save();
     ctx.globalAlpha = alpha;
     // NOTE: no ctx.filter here — CSS filters on canvas are very expensive on
     // many GPUs, and with two ghosts drawn every frame they can tank the fps.
     // The ghost is still distinguishable via globalAlpha.
-    drawBike(ctx, game, game.imgs);
+    drawBike(ctx, game, game.imgs, gm);
     ctx.restore();
-
-    game.motor = savedMotor;
   }
 
   function drawGhost(ctx, game) {
     if (game.status === "replaying") return;
-    // personal best ghost — blue tint
-    drawGhostBike(ctx, game, game._ghostData, 0.35, 200);
-    // world record ghost — red tint
-    drawGhostBike(ctx, game, game._worldRecordGhost, 0.25, 0);
+    // personal best ghost, then world record ghost
+    drawGhostBike(ctx, game, game._ghostData, 0.35);
+    drawGhostBike(ctx, game, game._worldRecordGhost, 0.25);
   }
 
   // ------------------------------------------------------------------
@@ -980,8 +1074,8 @@ EM.Render2 = (function () {
     const colonStep = digitW + colonGap;
 
     ctx.save();
-    ctx.globalAlpha = 0.7;
-    ctx.fillStyle = "#cfd8ea";
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = "#e8f0ff";
     let cx = x;
     for (let i = 0; i < timeStr.length; i++) {
       const ch = timeStr[i];
@@ -996,34 +1090,83 @@ EM.Render2 = (function () {
     ctx.restore();
   }
 
-  // Draw the full HUD: left panel (compact info) + right timer
+  // Exact pixel width drawTimer will occupy for a string.
+  function timerWidth(timeStr, scale) {
+    const digitW = Math.round(10 * scale) + 2;
+    const digitGap = Math.round(4 * scale), colonGap = Math.round(4 * scale);
+    let total = 0;
+    for (const ch of timeStr) total += (ch === ":" ? digitW + colonGap : digitW + digitGap);
+    return Math.max(0, total - digitGap);
+  }
+
+  // Translucent glass panel behind HUD elements (readability on any level).
+  function hudPanel(ctx, x, y, w, h) {
+    ctx.fillStyle = "rgba(6,10,20,0.55)";
+    if (ctx.roundRect) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 7);
+      ctx.fill();
+    } else {
+      ctx.fillRect(x, y, w, h);
+    }
+    ctx.strokeStyle = "rgba(130,150,190,0.20)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  }
+
+  function appleTotal(level) {
+    if (level._appleTotal === undefined) {
+      let n = 0;
+      if (level.objects) for (const o of level.objects) if (o.type === "apple") n++;
+      level._appleTotal = n;
+    }
+    return level._appleTotal;
+  }
+
+  // Draw the full HUD: left panel (best time + apples) + right timer
   function drawHud(ctx, game) {
     const m = game.motor;
     const w = game.view.w, h = game.view.h;
     const sc = h / 480; // scale factor relative to 640x480
+    const uis = game.uiScale || 1; // font compensation when CSS-scaled down
     const timerScale = sc * 0.7;
+    const timeStr = formatTime(game.status === "replaying" ? game.eddig : game.realTime);
 
-    // ---- left: best time (7-segment), only if completed ----
+    // ---- right: main timer (right edge fixed regardless of digit count) ----
+    const tw = timerWidth(timeStr, timerScale);
+    const tLh = Math.round(16 * timerScale);
+    hudPanel(ctx, w - tw - 30, 10, tw + 20, 2 * tLh + 10);
+    drawTimer(ctx, timeStr, w - tw - 20, 15, timerScale);
+
+    // ---- left: best time + apple counter ----
+    let panelBottom = 10;
     const bestEntry = EM.Win.getBest(game._levelFile);
     if (bestEntry) {
-      drawTimer(ctx, formatTime(bestEntry.best), 14, 14, timerScale);
+      const bestScale = timerScale * 0.8;
+      const bstr = formatTime(bestEntry.best);
+      const bw = timerWidth(bstr, bestScale);
+      const blh = Math.round(16 * bestScale);
+      hudPanel(ctx, 10, 10, bw + 20, 2 * blh + 10);
+      drawTimer(ctx, bstr, 20, 15, bestScale);
+      panelBottom = 10 + 2 * blh + 10;
     }
-
-    // ---- right: 7-segment timer ----
-    const timeStr = formatTime(game.status === "replaying" ? game.eddig : game.realTime);
-    const digitW = Math.round(10 * timerScale) + 2;
-    const colonGap = Math.round(4 * timerScale);
-    const timerWidth = 6 * (digitW + Math.round(4 * timerScale)) + 2 * colonGap;
-    drawTimer(ctx, timeStr, w - timerWidth - 60, 14, timerScale);
+    const totalApples = appleTotal(game.level);
+    const astr = `APPLES ${m.apple_count || 0}/${totalApples}`;
+    ctx.font = `bold ${Math.round(13 * uis)}px ui-monospace, Menlo, monospace`;
+    ctx.textAlign = "left";
+    const aw = ctx.measureText(astr).width;
+    hudPanel(ctx, 10, panelBottom + 8, aw + 20, Math.round(26 * uis));
+    ctx.fillStyle = (m.apple_count || 0) === totalApples ? "#7ee081" : "#ffd54f";
+    ctx.fillText(astr, 20, panelBottom + 8 + Math.round(18 * uis));
 
     // ---- replay overlay: big controls at bottom center ----
     if (game.status === "replaying") {
       const cx = w / 2;
-      const by = h - 50;
+      const by = h - 64;
 
       // speed indicator
       ctx.textAlign = "center";
-      ctx.font = "bold 22px ui-monospace, Menlo, monospace";
+      ctx.font = `bold ${Math.round(22 * uis)}px ui-monospace, Menlo, monospace`;
       if (game.replaySpeed === 0) {
         ctx.fillStyle = "#e57373";
         ctx.fillText("▮▮ PAUSED", cx, by - 50);
@@ -1036,12 +1179,11 @@ EM.Render2 = (function () {
       }
 
       // mode indicator
-      ctx.font = "14px ui-monospace, Menlo, monospace";
+      ctx.font = `${Math.round(14 * uis)}px ui-monospace, Menlo, monospace`;
       ctx.fillStyle = game.replayFrameMode ? "#a5d6a7" : "#78909c";
       ctx.fillText(game.replayFrameMode ? "[ FRAME BY FRAME ]" : "[ CONTINUOUS ]", cx, by - 28);
 
       // controls bar
-      ctx.font = "14px ui-monospace, Menlo, monospace";
       const ctrlY = by + 4;
       const items = [
         { key: "←", label: "rewind", active: game.replayArrowLeft },
@@ -1050,11 +1192,13 @@ EM.Render2 = (function () {
         { key: "→", label: "2x", active: game.replayArrowRight },
         { key: "↑", label: "3x", active: game.replayArrowUp },
       ];
-      const totalW = items.length * 120;
+      ctx.font = `${Math.round(14 * uis)}px ui-monospace, Menlo, monospace`;
+      const widths = items.map((it) => ctx.measureText(it.key).width + 16);
+      const totalW = widths.reduce((a, b) => a + b, 0) + 20 * (items.length - 1);
       let ix = cx - totalW / 2;
-      for (const item of items) {
-        // key box
-        const kw = ctx.measureText(item.key).width + 16;
+      for (let k = 0; k < items.length; k++) {
+        const item = items[k];
+        const kw = widths[k];
         ctx.fillStyle = item.active ? "rgba(255,213,79,0.25)" : "rgba(255,255,255,0.08)";
         ctx.strokeStyle = item.active ? "#ffd54f" : "rgba(255,255,255,0.15)";
         ctx.lineWidth = 1;
@@ -1066,18 +1210,18 @@ EM.Render2 = (function () {
         ctx.textAlign = "center";
         ctx.fillText(item.key, ix + kw / 2, ctrlY + 2);
         // label below
-        ctx.font = "10px ui-monospace, Menlo, monospace";
+        ctx.font = `${Math.round(10 * uis)}px ui-monospace, Menlo, monospace`;
         ctx.fillStyle = "#5a6a80";
         ctx.fillText(item.label, ix + kw / 2, ctrlY + 20);
-        ctx.font = "14px ui-monospace, Menlo, monospace";
+        ctx.font = `${Math.round(14 * uis)}px ui-monospace, Menlo, monospace`;
         ix += kw + 20;
       }
 
       // N/P hint
       ctx.textAlign = "center";
-      ctx.font = "12px ui-monospace, Menlo, monospace";
+      ctx.font = `${Math.round(12 * uis)}px ui-monospace, Menlo, monospace`;
       ctx.fillStyle = "#5a6a80";
-      ctx.fillText("N/P — next/prev level  ·  M — menu", cx, by + 42);
+      ctx.fillText("N/P — next/prev level  ·  M — menu", cx, by + 40);
       ctx.textAlign = "left";
     }
 
@@ -1090,7 +1234,7 @@ EM.Render2 = (function () {
       ctx.font = "bold 48px ui-monospace, Menlo, monospace";
       ctx.textAlign = "center";
       ctx.fillStyle = "#ffd54f";
-      ctx.fillText(Math.ceil(game._rewindCountdown).toString(), w / 2, h / 2 + 16);
+      ctx.fillText(game._rewindCountdown.toFixed(1), w / 2, h / 2 + 16);
       ctx.font = "14px ui-monospace, Menlo, monospace";
       ctx.fillStyle = "#cfd8ea";
       ctx.fillText("GET READY", w / 2, h / 2 + 36);
@@ -1120,6 +1264,73 @@ EM.Render2 = (function () {
     }
   }
 
+  // ------------------------------------------------------------------
+  // atmosphere & shadows (cached sprites; no per-frame filters)
+  // ------------------------------------------------------------------
+  let _shadowSprite = null;
+  function getShadowSprite() {
+    if (_shadowSprite) return _shadowSprite;
+    const c = document.createElement("canvas");
+    c.width = 128; c.height = 64;
+    const g = c.getContext("2d");
+    g.translate(64, 32);
+    g.scale(1, 0.5);
+    const grad = g.createRadialGradient(0, 0, 0, 0, 0, 64);
+    grad.addColorStop(0, "rgba(0,0,0,0.65)");
+    grad.addColorStop(0.55, "rgba(0,0,0,0.28)");
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = grad;
+    g.fillRect(-64, -64, 128, 128);
+    _shadowSprite = c;
+    return c;
+  }
+
+  // Soft contact shadow under the live bike (fades out in the air). This is
+  // purely cosmetic and costs one small drawImage per frame.
+  function drawBikeShadow(ctx, game) {
+    const m = game.motor;
+    if (!m || !m.left_wheel || !m.right_wheel) return;
+    const contact = Math.max(Number(m.left_wheel.contact) || 0, Number(m.right_wheel.contact) || 0);
+    if (contact <= 0) return;
+    const l = fileToScreen(game, { x: m.left_wheel.r.x, y: -m.left_wheel.r.y });
+    const r = fileToScreen(game, { x: m.right_wheel.r.x, y: -m.right_wheel.r.y });
+    const cx = (l.x + r.x) / 2;
+    const cy = (l.y + r.y) / 2 + m.left_wheel.radius * game.scale * 0.85;
+    const w = Math.max(46, Math.abs(l.x - r.x) + 34);
+    const h = w * 0.3;
+    ctx.save();
+    ctx.globalAlpha = 0.5 * Math.min(1, contact);
+    ctx.drawImage(getShadowSprite(), cx - w / 2, cy - h / 2, w, h);
+    ctx.restore();
+  }
+
+  // Cached screen-space atmosphere: edge vignette + warm top light. One
+  // drawImage per frame, no filters.
+  let _vignette = null, _vignetteKey = "";
+  function getVignette(w, h) {
+    const key = w + "x" + h;
+    if (_vignette && _vignetteKey === key) return _vignette;
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const g = c.getContext("2d");
+    const r = g.createRadialGradient(w * 0.5, h * 0.48, Math.min(w, h) * 0.32,
+                                    w * 0.5, h * 0.48, Math.max(w, h) * 0.75);
+    r.addColorStop(0, "rgba(0,0,0,0)");
+    r.addColorStop(0.7, "rgba(0,8,20,0.06)");
+    r.addColorStop(1, "rgba(0,8,20,0.30)");
+    g.fillStyle = r;
+    g.fillRect(0, 0, w, h);
+    const l = g.createLinearGradient(0, 0, 0, h);
+    l.addColorStop(0, "rgba(255,238,200,0.10)");
+    l.addColorStop(0.28, "rgba(255,238,200,0)");
+    l.addColorStop(1, "rgba(20,10,40,0.05)");
+    g.fillStyle = l;
+    g.fillRect(0, 0, w, h);
+    _vignette = c;
+    _vignetteKey = key;
+    return c;
+  }
+
   function draw(ctx, game, imgs) {
     ctx.fillStyle = "#0b1424";
     ctx.fillRect(0, 0, game.view.w, game.view.h);
@@ -1130,13 +1341,16 @@ EM.Render2 = (function () {
     // static pixel grid so the upscale is exact and nothing shimmers.
     game.levelRenderer.blit(ctx, { x: game.cam.x, y: -game.cam.y }, game.scale, game.view.w, game.view.h);
     drawObjects(ctx, game, imgs);
+    drawBikeShadow(ctx, game);
     drawBike(ctx, game, imgs);
     // Ghosts drawn ON TOP of the live bike so they stay visible even when
     // overlapping the rider (e.g. right after a restart both start at the
     // same spot and the ghost would otherwise be hidden underneath).
     drawGhost(ctx, game);
-    drawHud(ctx, game);
+    // atmosphere under the HUD so text stays crisp
+    ctx.drawImage(getVignette(game.view.w, game.view.h), 0, 0);
     drawMinimap(ctx, game);
+    drawHud(ctx, game);
   }
 
   // ------------------------------------------------------------------
@@ -1153,21 +1367,30 @@ EM.Render2 = (function () {
   //
   // File coords are y-DOWN (sky=small y, ground=large y), same as canvas.
   // ------------------------------------------------------------------
-  // Minimap containment-tree cache: the tree is view-independent (only the
-  // rider-centered window moves), so build it once per level object.
-  const _minimapTreeCache = new WeakMap(); // level -> { tree, version }
-  function getMinimapTree(level) {
-    let cached = _minimapTreeCache.get(level);
-    if (!cached) {
-      const tree = [];
-      for (const poly of level.polygons) {
-        if (poly.grass) continue;
-        addPoly(poly.pts, tree); // built in FILE coords, mapped per-frame below
-      }
-      cached = tree;
-      _minimapTreeCache.set(level, cached);
+  // Minimap terrain outline cached as a Path2D in world (file) coordinates:
+  // built once per level and reused every frame under a transform, instead of
+  // rebuilding the clip path from every polygon vertex 60 times a second.
+  const _minimapPathCache = new WeakMap(); // level -> Path2D
+  function getMinimapPath(level) {
+    let path = _minimapPathCache.get(level);
+    if (path) return path;
+    const tree = [];
+    for (const poly of level.polygons) {
+      if (poly.grass) continue;
+      addPoly(poly.pts, tree); // built in FILE coords
     }
-    return cached;
+    path = new Path2D();
+    (function addClip(nodes) {
+      for (const node of nodes) {
+        const verts = node.vertices;
+        path.moveTo(verts[verts.length - 1][0], verts[verts.length - 1][1]);
+        for (let z = verts.length - 2; z >= 0; z--) path.lineTo(verts[z][0], verts[z][1]);
+        path.closePath();
+        addClip(node.inner);
+      }
+    })(tree);
+    _minimapPathCache.set(level, path);
+    return path;
   }
 
   function drawMinimap(ctx, game) {
@@ -1206,37 +1429,15 @@ EM.Render2 = (function () {
     ctx.fillStyle = "#59a4e1";
     ctx.fillRect(bx, by, mw, mh);
 
-    // --- terrain: clip-fill using the CACHED containment tree (file coords),
-    // mapping vertices to minimap space only for the visible part ---
-    const solidTree = getMinimapTree(level);
+    // --- terrain: fill the cached world-space outline through a transform ---
+    const solidPath = getMinimapPath(level);
     ctx.save();
-    ctx.beginPath();
-    ctx.rect(bx, by, mw, mh);
-    (function addClip(tree) {
-      for (const node of tree) {
-        // cheap reject: polygon bbox vs minimap viewport
-        const v0 = node.vertices;
-        let minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity;
-        for (let z = 0; z < v0.length; z++) {
-          const X = v0[z][0], Y = v0[z][1];
-          if (X < minx) minx = X; if (X > maxx) maxx = X;
-          if (Y < miny) miny = Y; if (Y > maxy) maxy = Y;
-        }
-        if (maxx * sc < viewMinX * sc - bx || minx * sc > (viewMinX * sc + mw)) {
-          // bbox entirely outside horizontally — skip subtree
-          if ((minx - px) * sc > mw / 2 + bx || (px - maxx) * sc > mw / 2 + bx) continue;
-        }
-        const v = v0.map((pt) => [mx(pt[0]), my(pt[1])]);
-        ctx.moveTo(v[v.length - 1][0], v[v.length - 1][1]);
-        for (let z = v.length - 2; z >= 0; z--)
-          ctx.lineTo(v[z][0], v[z][1]);
-        ctx.closePath();
-        addClip(node.inner);
-      }
-    })(solidTree);
-    ctx.clip();
+    ctx.translate(bx, by);
+    ctx.scale(sc, sc);
+    ctx.translate(-viewMinX, -viewMinY);
+    ctx.clip(solidPath);
     ctx.fillStyle = "#192841";  // dark blue terrain
-    ctx.fillRect(bx, by, mw, mh);
+    ctx.fillRect(viewMinX, viewMinY, mw / sc, mh / sc);
     ctx.restore();
 
     // --- objects as colored dots (viewfood/viewexit/viewkiller) ---
@@ -1244,6 +1445,7 @@ EM.Render2 = (function () {
       for (const o of level.objects) {
         if (!o.active) continue;
         if (o.x < viewMinX || o.x > px + worldHalfW) continue;
+        if (o.y < viewMinY || o.y > py + worldHalfH) continue;
         let col = null, r = 2.5;
         if (o.type === "apple") col = "#ff4444";
         else if (o.type === "exit") col = "#ff8800";
@@ -1284,8 +1486,9 @@ EM.Render2 = (function () {
                     game.activePack === "eol" ? ' (EOL)' :
                     game.activePack === "elmapack" ? ' (Elmapack)' : '';
     const suffix = packSfx;
+    const uis = game.uiScale || 1;
     ctx.fillStyle = "#cfd8ea";
-    ctx.font = "bold 12px ui-monospace, Menlo, monospace";
+    ctx.font = "bold " + Math.round(12 * uis) + "px ui-monospace, Menlo, monospace";
     ctx.textAlign = "left";
     ctx.fillText(levelNum + ". '" + cleanName + "'" + suffix, bx, by + mh + 16);
   }
@@ -1686,7 +1889,9 @@ EM.Render2 = (function () {
     ctx.fillStyle = "#5a6a80";
     ctx.font = uiFont(12) + "px ui-monospace, Menlo, monospace";
     ctx.textAlign = "center";
-    ctx.fillText("↑↓←→  ·  Enter watch replay  ·  Esc close", w / 2, h - 16 * sc);
+    const wrReady = game._wrTimes && Object.keys(game._wrTimes).length > 0;
+    ctx.fillText(wrReady ? "↑↓←→  ·  Enter watch replay  ·  Esc close"
+                         : "loading WR replays…  ·  Esc close", w / 2, h - 16 * sc);
     ctx.textAlign = "left";
   }
 

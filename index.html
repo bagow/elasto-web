@@ -11,16 +11,18 @@
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" type="image/png" href="apple-touch-icon.png" sizes="180x180">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="canonical" href="https://spryt.github.io/elma-web/">
+<link rel="canonical" href="https://bagow.github.io/elasto-web/">
 <meta name="theme-color" content="#0a0f1a">
 <!-- Open Graph -->
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Elasto Mania — browser port">
 <meta property="og:title" content="Elasto Mania — play online in your browser">
 <meta property="og:description" content="Faithful web port of the classic Elasto Mania bike game: original physics, 700+ levels, ghost riders, WR replays and death rewind. Free, no install.">
-<meta property="og:url" content="https://spryt.github.io/elma-web/">
+<meta property="og:url" content="https://bagow.github.io/elasto-web/">
+<meta property="og:image" content="https://bagow.github.io/elasto-web/apple-touch-icon.png">
 <!-- Twitter -->
 <meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://bagow.github.io/elasto-web/apple-touch-icon.png">
 <meta name="twitter:title" content="Elasto Mania — play online in your browser">
 <meta name="twitter:description" content="Faithful web port of the classic Elasto Mania bike game: original physics, 700+ levels, ghost riders, WR replays and death rewind.">
 <!-- Structured data: VideoGame -->
@@ -33,6 +35,7 @@
   "description": "A faithful, fan-made browser port of the classic 2D motorbike trial game Elasto Mania. Original physics, 700+ community levels, personal-best and world-record ghost riders, world-record replays and a death-rewind feature.",
   "genre": ["Sports", "Racing", "Platformer", "Trial"],
   "gamePlatform": "Web Browser",
+  "url": "https://bagow.github.io/elasto-web/",
   "applicationCategory": "Game",
   "playMode": "SinglePlayer",
   "operatingSystem": "Any (web browser)",
@@ -54,7 +57,10 @@
   #wrap { display: flex; flex-direction: column; align-items: center; padding: 10px; }
   canvas {
     border: 1px solid #2a3350;
-    image-rendering: pixelated;
+    /* Smooth scaling: the 1280x960 backbuffer is drawn with smooth canvas
+       textures already, so bilinear CSS scaling looks better than pixelated
+       on non-integer display sizes. */
+    image-rendering: auto;
     /* internal 1280x960 (2x 640x480), scaled to fit */
     width: min(100vw - 20px, calc((100vh - 60px) * 4 / 3));
     cursor: none;
@@ -71,7 +77,6 @@
     white-space: nowrap; border: 0;
   }
 </style>
-<script src="https://cdn.logview.ru/script.js" defer data-site-id="d774f978375c"></script>
 </head>
 <body>
 <main class="seo-only" aria-hidden="false">
@@ -103,15 +108,15 @@
 <script src="js/level.js?v=31"></script>
 <script src="js/levfile.js?v=30"></script>
 <script src="js/physics.js?v=31"></script>
-<script src="js/lgr.js?v=37"></script>
+<script src="js/lgr.js?v=38"></script>
 <script src="js/render.js?v=29"></script>
-<script src="js/render2.js?v=163"></script>
-<script src="js/sound.js?v=30"></script>
-<script src="js/win.js?v=5"></script>
-<script src="js/recorder.js?v=4"></script>
-<script src="js/menu.js?v=3"></script>
+<script src="js/render2.js?v=164"></script>
+<script src="js/sound.js?v=31"></script>
+<script src="js/win.js?v=6"></script>
+<script src="js/recorder.js?v=5"></script>
+<script src="js/menu.js?v=4"></script>
 <script src="js/elmapack.js?v=1"></script>
-<script src="js/main.js?v=39"></script>
+<script src="js/main.js?v=40"></script>
 <script>
   // boot() is async; window.Game is set inside it once the game object exists
   EM.Main.boot(document.getElementById("game"));

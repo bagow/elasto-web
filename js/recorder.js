@@ -59,7 +59,7 @@ EM.Recorder = (function () {
   // ---- Serialization ----
 
   // Hard limits from the original engine (RECORDER.CPP:15-16):
-  // 8981 frames ≈ 5 minutes at ~68.68 fps; 3900 sound events max.
+  // 8981 frames ≈ 5 minutes at 30 fps; 3900 sound events max.
   const MAX_REC_FRAMES = 8981;
   const MAX_REC_EVENTS = 3900;
 
@@ -310,7 +310,7 @@ EM.Recorder = (function () {
 
   // Save the personal-best replay. Returns the storage key.
   function save(rec, levelName, levelFile) {
-    const key = makeRecordKey(levelFile, levelName, false);
+    const key = makeRecordKey(levelFile, false);
     cacheSet(key, normalizeReplay(rec, levelName, levelFile));
     idbPut(makeReplayRecord(rec, levelName, levelFile, false));
     return key;
@@ -516,7 +516,7 @@ EM.Recorder = (function () {
     // encoding / FlagTag data (ADATOK.CPP berakrecbehosszat), NOT gravity.
     // Mark parsed replays so ghost drawing doesn't misread gravity bits;
     // .rec ghosts don't integrate physics, so gravity state is irrelevant.
-    return { level: levelName, frames, events: [], fps: 30 / (182 * 0.0024), fromNativeRec: true };
+    return { level: levelName, frames, events: [], fps: FPS, fromNativeRec: true };
   }
 
   // Load a .rec file via fetch and parse it.

@@ -5,10 +5,11 @@ EM.Sound = (function () {
   let ac = null;
   let master = null;
   let muted = false;
+  let initFailed = false;
   const buffers = {};
 
   function ensure() {
-    if (ac) return;
+    if (ac || initFailed) return;
     try {
       ac = new (window.AudioContext || window.webkitAudioContext)();
       master = ac.createGain();
@@ -25,6 +26,7 @@ EM.Sound = (function () {
       comp.connect(ac.destination);
     } catch (e) {
       ac = null;
+      initFailed = true; // don't retry constructing an AudioContext every frame
     }
   }
 
@@ -64,6 +66,11 @@ EM.Sound = (function () {
     g.gain.value = vol !== undefined ? vol : 1.0;
     src.connect(g);
     g.connect(master);
+    // Release the nodes as soon as the one-shot finishes (the engine loop
+    // keeps its references and is stopped explicitly).
+    src.onended = () => {
+      try { src.disconnect(); g.disconnect(); } catch (e) {}
+    };
     src.start();
     return { src, gain: g };
   }

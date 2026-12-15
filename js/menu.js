@@ -20,8 +20,12 @@ EM.Menu = (function () {
 
   // ---- Settings ----
   function loadSettings() {
-    try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || defaultSettings(); }
-    catch { return defaultSettings(); }
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+      // Merge over defaults: a settings blob written by an older version may
+      // miss keys, and a missing key must not silently read as "off".
+      return Object.assign(defaultSettings(), parsed && typeof parsed === "object" ? parsed : {});
+    } catch { return defaultSettings(); }
   }
   function defaultSettings() {
     return { ghostWorldRecord: true, ghostPersonal: true, sound: true };
@@ -45,18 +49,22 @@ EM.Menu = (function () {
   // Cached: drawMenu runs every frame and getBest hits localStorage per
   // level (hundreds of sync reads per frame without the cache). The cache
   // is invalidated whenever a new time is recorded.
-  const _completedCache = new Map(); // levelsRef -> count
+  const _completedCache = new Map(); // cacheKey -> count
   function invalidateCompletedCache() {
     _completedCache.clear();
   }
-  function countCompleted(levels) {
+  function countCompleted(levels, cacheKey) {
     if (!levels) return 0;
-    if (_completedCache.has(levels)) return _completedCache.get(levels);
+    // Callers whose levels array is rebuilt every frame (Elmapack's flatMap)
+    // must pass a stable key, otherwise the identity-keyed cache never hits
+    // and the Map grows without bound.
+    const key = cacheKey || levels;
+    if (_completedCache.has(key)) return _completedCache.get(key);
     let c = 0;
     for (const url of levels) {
       if (EM.Win.getBest(url)) c++;
     }
-    _completedCache.set(levels, c);
+    _completedCache.set(key, c);
     return c;
   }
 
@@ -100,7 +108,7 @@ EM.Menu = (function () {
         if (i < PACK_ITEMS.length) {
           const pack = PACK_ITEMS[i];
           const levels = pack.getLevels ? pack.getLevels() : null;
-          const done = levels ? countCompleted(levels) : 0;
+          const done = levels ? countCompleted(levels, pack.id) : 0;
           const pad = (pack.label + "                          ").slice(0, 22);
           const countStr = done + "/" + pack.count;
           const countColor = done === pack.count ? "#7ee081" : (done > 0 ? "#7ddf7d" : "#6a7a94");

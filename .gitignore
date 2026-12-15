@@ -8,4 +8,5 @@ __pycache__/
 
 # Dev artifacts (not part of the published game)
 screenshots/
+_site/
 TODO

@@ -51,6 +51,17 @@ EM.Lgr = (function () {
     return c;
   }
 
+  // CanvasPattern cache (per context + image). Tiling a texture with a single
+  // pattern fill is dramatically faster than a nested drawImage loop.
+  const _patCache = new WeakMap(); // ctx -> Map(img -> CanvasPattern)
+  function getPattern(ctx, img) {
+    let m = _patCache.get(ctx);
+    if (!m) { m = new Map(); _patCache.set(ctx, m); }
+    let p = m.get(img);
+    if (!p) { p = ctx.createPattern(img, "repeat"); m.set(img, p); }
+    return p;
+  }
+
   // Wrap an Image with the draw helpers used by the renderer.
   function wrap(img) {
     const w = img.naturalWidth || img.width;
@@ -68,20 +79,14 @@ EM.Lgr = (function () {
         ctx.drawImage(img, 0, 0);
       },
       // tile the image over (0,0)-(w,h) in the current unit space.
-      // Uses a cached canvas pattern (single GPU fill) instead of a drawImage
+      // Uses a cached canvas pattern (single fill) instead of a drawImage
       // loop — hundreds of drawImage calls on a multi-megapixel canvas were
       // the dominant cost of level loading.
       repeat(ctx, w, h) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, w, h);
-        ctx.clip();
-        for (let y = 0; y < h; y += img.height) {
-          for (let x = 0; x < w; x += img.width) {
-            ctx.drawImage(img, x, y);
-          }
-        }
-        ctx.restore();
+        const pat = getPattern(ctx, img);
+        if (!pat) return;
+        ctx.fillStyle = pat;
+        ctx.fillRect(0, 0, w, h);
       },
       // draw frame `num` of a horizontal sprite strip with `of` frames
       // into the unit square
@@ -121,7 +126,13 @@ EM.Lgr = (function () {
       const img = new Image();
       img.onload = () => {
         const o = wrap(img);
-        o.borders = computeBorders(o);
+        // Only the grass tuft sprites need per-column top alpha borders
+        // (render2.js grass strip placement). Computing them for every image
+        // meant a synchronous getImageData readback of the whole art set,
+        // including multi-megapixel sky textures.
+        if (name.indexOf("qup_") === 0 || name.indexOf("qdown_") === 0) {
+          o.borders = computeBorders(o);
+        }
         resolve(o);
       };
       img.onerror = () => reject(new Error("cannot load " + BASE + name + ".png"));

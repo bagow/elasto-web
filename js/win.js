@@ -8,20 +8,26 @@ EM.Win = (function () {
 
   let _migrated = false;
 
+  // In-memory leaderboard cache: load() is called from the HUD every frame
+  // (and once per level from the level-select overlay), so parsing the JSON
+  // from localStorage on every call was a per-frame cost that grew with the
+  // number of completed levels.
+  let _dataCache = null;
+
   let _lastCorruptBackup = null;
   function load() {
+    if (_dataCache) return _dataCache;
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return {};
+      if (!raw) return (_dataCache = {});
       const parsed = JSON.parse(raw);
       // v1 format was a bare map; v2 wraps it with a version field.
-      if (parsed && typeof parsed === "object" && parsed.v === SCHEMA_VERSION) return parsed.entries || {};
-      if (parsed && typeof parsed === "object") return parsed; // legacy bare map
-      return {};
+      if (parsed && typeof parsed === "object" && parsed.v === SCHEMA_VERSION) return (_dataCache = parsed.entries || {});
+      if (parsed && typeof parsed === "object") return (_dataCache = parsed); // legacy bare map
+      return (_dataCache = {});
     } catch (e) {
       // Corrupt blob: keep it for forensics instead of silently wiping all
-      // times on the next save. Back up each distinct blob only once —
-      // load() runs every frame from HUD draws, don't spam keys.
+      // times on the next save. Back up each distinct blob only once.
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw && raw !== _lastCorruptBackup) {
@@ -30,9 +36,18 @@ EM.Win = (function () {
         }
         console.warn("leaderboard JSON corrupt — backed up and starting fresh", e);
       } catch (_) {}
-      return {};
+      return (_dataCache = {});
     }
   }
+
+  // Another tab changed the leaderboard: drop the caches.
+  try {
+    window.addEventListener("storage", (e) => {
+      if (e.key !== STORAGE_KEY) return;
+      _dataCache = null;
+      if (window.EM && EM.Menu && EM.Menu.invalidateCompletedCache) EM.Menu.invalidateCompletedCache();
+    });
+  } catch (_) {}
 
   // One-time migration: rename old name-based keys to URL-based keys
   function migrateIfNeeded(data) {
@@ -62,6 +77,7 @@ EM.Win = (function () {
   }
 
   function save(data) {
+    _dataCache = data;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: SCHEMA_VERSION, entries: data }));
     } catch (e) {
@@ -126,6 +142,8 @@ EM.Win = (function () {
       rank++; // 1-based
     }
     save(data);
+    // Menu completed-counts are cached; a new time invalidates them.
+    if (EM.Menu && EM.Menu.invalidateCompletedCache) EM.Menu.invalidateCompletedCache();
     return { improved, diff, best: entry.best, rank };
   }
 
