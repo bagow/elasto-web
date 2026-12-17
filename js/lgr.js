@@ -140,11 +140,46 @@ EM.Lgr = (function () {
     return b;
   }
 
+  // Tiled material textures get a mild unsharp mask so the 48->96 px/m
+  // upscale reads crisper. Edge neighbours wrap around, so seamless tiling
+  // is preserved exactly.
+  const SHARPEN_NAMES = new Set(["ground", "sky", "qgrass", "brick", "stone1", "stone2", "stone3"]);
+  function sharpen(img, amount) {
+    const w = img.width, h = img.height;
+    if (!w || !h) return img;
+    const c = makeImg();
+    c.width = w; c.height = h;
+    const g = c.getContext("2d");
+    g.drawImage(img, 0, 0);
+    let id;
+    try { id = g.getImageData(0, 0, w, h); } catch (e) { return c; }
+    const d = id.data;
+    const src = new Uint8ClampedArray(d);
+    const a = amount, k = 1 + 4 * a, n = -a;
+    for (let y = 0; y < h; y++) {
+      const ym = ((y - 1 + h) % h) * w, yp = ((y + 1) % h) * w, yc = y * w;
+      for (let x = 0; x < w; x++) {
+        const xm = (x - 1 + w) % w, xp = (x + 1) % w;
+        for (let ch = 0; ch < 3; ch++) {
+          const i = (yc + x) * 4 + ch;
+          d[i] = k * src[i] + n * (
+            src[(yc + xm) * 4 + ch] + src[(yc + xp) * 4 + ch] +
+            src[(ym + x) * 4 + ch] + src[(yp + x) * 4 + ch]
+          );
+        }
+      }
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  }
+
   function load(name) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        const o = wrap(grade(img));
+        let art = grade(img);
+        if (SHARPEN_NAMES.has(name)) art = sharpen(art, 0.35);
+        const o = wrap(art);
         // Only the grass tuft sprites need per-column top alpha borders
         // (render2.js grass strip placement). Computing them for every image
         // meant a synchronous getImageData readback of the whole art set,

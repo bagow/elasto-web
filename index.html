@@ -52,23 +52,64 @@
 }
 </script>
 <style>
-  html, body { margin: 0; padding: 0; background: #0a0f1a; color: #cfe3ff;
+  html, body { margin: 0; padding: 0; background: #05070d; color: #cfe3ff;
     font-family: ui-monospace, Menlo, monospace; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 700px at 72% -10%, rgba(62,100,160,0.35), transparent 60%),
+      radial-gradient(900px 600px at 15% 110%, rgba(255,150,70,0.10), transparent 60%),
+      linear-gradient(180deg, #0a1020 0%, #05070d 100%);
+    overflow-x: hidden;
+  }
   #wrap { display: flex; flex-direction: column; align-items: center; padding: 10px; }
-  canvas {
-    border: 1px solid #2a3350;
+  #stage {
+    position: relative;
+    width: min(100vw - 20px, calc((100vh - 60px) * 4 / 3));
+    aspect-ratio: 4 / 3;
+    border-radius: 12px;
+    box-shadow:
+      0 0 0 1px rgba(255, 190, 120, 0.18),
+      0 0 70px rgba(255, 170, 80, 0.10),
+      0 30px 80px rgba(0, 0, 0, 0.65);
+  }
+  /* ambient glow behind the game frame (static: cheap to composite) */
+  #stage::before {
+    content: "";
+    position: absolute;
+    inset: -26px;
+    z-index: -1;
+    border-radius: 26px;
+    background:
+      radial-gradient(60% 60% at 30% 20%, rgba(255, 170, 80, 0.16), transparent 70%),
+      radial-gradient(60% 60% at 75% 85%, rgba(80, 140, 255, 0.14), transparent 70%);
+  }
+  #game {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 12px;
     /* Smooth scaling: the 1280x960 backbuffer is drawn with smooth canvas
        textures already, so bilinear CSS scaling looks better than pixelated
        on non-integer display sizes. */
     image-rendering: auto;
-    /* internal 1280x960 (2x 640x480), scaled to fit */
-    width: min(100vw - 20px, calc((100vh - 60px) * 4 / 3));
     cursor: none;
   }
-  canvas.cursor-visible {
-    cursor: default;
+  #game.cursor-visible { cursor: default; }
+  /* compositor-only presentation layers: no per-frame JS cost */
+  .fx { position: absolute; inset: 0; border-radius: 12px; pointer-events: none; }
+  .fx-grade {
+    background: linear-gradient(135deg,
+      rgba(255, 186, 110, 0.10),
+      rgba(255, 255, 255, 0) 42%,
+      rgba(70, 110, 255, 0.10) 100%);
   }
-  #hint { font-size: 12px; color: #7d8db0; margin-top: 6px; text-align: center; }
+  .fx-vignette {
+    background: radial-gradient(ellipse at 50% 46%,
+      rgba(0, 0, 0, 0) 52%, rgba(2, 6, 16, 0.42) 100%);
+  }
+  #hint { font-size: 12px; color: #7d8db0; margin-top: 10px; text-align: center;
+    letter-spacing: 0.06em; }
   /* SEO-only content: visually hidden, still crawlable and readable by
      screen readers. Does not affect the game layout. */
   .seo-only {
@@ -100,7 +141,11 @@
   History of the game (1994–2018): <a href="https://televisio.org/en/60-history-of-elasto-mania-c-1994-2018">the history of Elasto Mania</a>.</p>
 </main>
 <div id="wrap">
-  <canvas id="game" width="1280" height="960"></canvas>
+  <div id="stage">
+    <canvas id="game" width="1280" height="960"></canvas>
+    <div class="fx fx-grade" aria-hidden="true"></div>
+    <div class="fx fx-vignette" aria-hidden="true"></div>
+  </div>
   <div id="hint">↑ gas · ↓ brake · ←/→ volt · Alt turn · R restart · Esc pause · Tab levels</div>
 </div>
 
@@ -108,7 +153,7 @@
 <script src="js/level.js?v=31"></script>
 <script src="js/levfile.js?v=30"></script>
 <script src="js/physics.js?v=31"></script>
-<script src="js/lgr.js?v=40"></script>
+<script src="js/lgr.js?v=41"></script>
 <script src="js/render.js?v=29"></script>
 <script src="js/render2.js?v=166"></script>
 <script src="js/sound.js?v=31"></script>
