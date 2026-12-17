@@ -1486,8 +1486,8 @@ EM.Render2 = (function () {
     const r = g.createRadialGradient(w * 0.5, h * 0.48, Math.min(w, h) * 0.32,
                                     w * 0.5, h * 0.48, Math.max(w, h) * 0.75);
     r.addColorStop(0, "rgba(0,0,0,0)");
-    r.addColorStop(0.7, "rgba(0,8,20,0.07)");
-    r.addColorStop(1, "rgba(0,8,20,0.36)");
+    r.addColorStop(0.75, "rgba(0,8,20,0.05)");
+    r.addColorStop(1, "rgba(0,8,20,0.24)");
     g.fillStyle = r;
     g.fillRect(0, 0, w, h);
     // warm sun haze in the upper right
