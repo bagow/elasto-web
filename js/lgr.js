@@ -45,6 +45,8 @@ EM.Lgr = (function () {
     "q1body", "q1forarm", "q1leg", "q1thigh", "q1up_arm",
   ];
   for (const d of PICT_DEFS) if (!REQUIRED.includes(d[0])) REQUIRED.push(d[0]);
+  // sky layers for the procedural default sky (not part of the original LGR)
+  REQUIRED.push("cloudsA", "cloudsB");
 
   function makeImg() {
     const c = document.createElement("canvas");
@@ -54,7 +56,7 @@ EM.Lgr = (function () {
   // Global art grade: a slightly richer, more contrasted palette. Applied
   // once per source image at load time (a per-frame canvas filter would be
   // far too slow). Alpha is untouched, so sprite edges stay clean.
-  const GRADE_FILTER = "saturate(1.45) contrast(1.07)";
+  const GRADE_FILTER = "saturate(1.18) contrast(1.04)";
   function grade(img) {
     try {
       const c = makeImg();
@@ -143,7 +145,7 @@ EM.Lgr = (function () {
   // Tiled material textures get a mild unsharp mask so the 48->96 px/m
   // upscale reads crisper. Edge neighbours wrap around, so seamless tiling
   // is preserved exactly.
-  const SHARPEN_NAMES = new Set(["ground", "sky", "qgrass", "brick", "stone1", "stone2", "stone3"]);
+  const SHARPEN_NAMES = new Set(["ground", "qgrass", "brick", "stone1", "stone2", "stone3"]);
   function sharpen(img, amount) {
     const w = img.width, h = img.height;
     if (!w || !h) return img;
@@ -177,8 +179,9 @@ EM.Lgr = (function () {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        let art = grade(img);
-        if (SHARPEN_NAMES.has(name)) art = sharpen(art, 0.35);
+        const isCloud = name.indexOf("clouds") === 0;
+        let art = isCloud ? img : grade(img);
+        if (!isCloud && SHARPEN_NAMES.has(name)) art = sharpen(art, 0.3);
         const o = wrap(art);
         // Only the grass tuft sprites need per-column top alpha borders
         // (render2.js grass strip placement). Computing them for every image

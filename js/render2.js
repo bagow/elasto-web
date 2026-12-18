@@ -41,6 +41,85 @@ EM.Render2 = (function () {
   }
 
   // ------------------------------------------------------------------
+  // Procedural realistic sky (default "sky" material): cached gradient with
+  // horizon haze and sun glow, plus two parallax cloud layers drifting slowly.
+  // ------------------------------------------------------------------
+  let _skyGradient = null, _skyGradientKey = "";
+  function getSkyGradient(w, h) {
+    const key = w + "x" + h;
+    if (_skyGradient && _skyGradientKey === key) return _skyGradient;
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const g = c.getContext("2d");
+    const lg = g.createLinearGradient(0, 0, 0, h);
+    lg.addColorStop(0, "#1a4f9e");
+    lg.addColorStop(0.36, "#3c82d0");
+    lg.addColorStop(0.70, "#8bc0e8");
+    lg.addColorStop(1, "#d7e9f3");
+    g.fillStyle = lg;
+    g.fillRect(0, 0, w, h);
+    // warm horizon haze
+    const hz = g.createLinearGradient(0, h * 0.60, 0, h);
+    hz.addColorStop(0, "rgba(255,250,236,0)");
+    hz.addColorStop(1, "rgba(255,246,226,0.38)");
+    g.fillStyle = hz;
+    g.fillRect(0, h * 0.60, w, h * 0.40);
+    // sun disc + glow in the upper right
+    const sx = w * 0.78, sy = h * 0.10;
+    const sun = g.createRadialGradient(sx, sy, 0, sx, sy, Math.min(w, h) * 0.6);
+    sun.addColorStop(0, "rgba(255,252,238,0.95)");
+    sun.addColorStop(0.07, "rgba(255,247,214,0.70)");
+    sun.addColorStop(0.28, "rgba(255,238,190,0.22)");
+    sun.addColorStop(1, "rgba(255,238,190,0)");
+    g.fillStyle = sun;
+    g.fillRect(0, 0, w, h);
+    _skyGradient = c;
+    _skyGradientKey = key;
+    return c;
+  }
+
+  // Pre-scaled cloud layer tiles: scaling 1024x512 cloud images on every
+  // drawImage is costly, so each layer is rendered once at its on-screen
+  // tile size and then blitted 1:1.
+  const _cloudTiles = new WeakMap(); // img -> Map("wxh" -> canvas)
+  function getCloudTile(img, tileW, tileH) {
+    let m = _cloudTiles.get(img);
+    if (!m) { m = new Map(); _cloudTiles.set(img, m); }
+    const key = tileW + "x" + tileH;
+    let c = m.get(key);
+    if (!c) {
+      c = document.createElement("canvas");
+      c.width = tileW; c.height = tileH;
+      const g = c.getContext("2d");
+      g.imageSmoothingEnabled = true;
+      g.drawImage(img, 0, 0, tileW, tileH);
+      m.set(key, c);
+    }
+    return c;
+  }
+
+  function drawProceduralSky(ctx, cam, s, w, h, imgs) {
+    ctx.drawImage(getSkyGradient(w, h), 0, 0);
+    const t = performance.now() * 0.001;
+    const layer = (img, tileW, tileH, para, drift, alpha) => {
+      if (!img) return;
+      const tile = getCloudTile(img, tileW, tileH);
+      const ox = Math.floor(mod(-cam.x * s * para + t * drift, tileW));
+      const oy = Math.floor(mod(-cam.y * s * para * 0.5, tileH));
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      for (let y = oy - tileH; y < h; y += tileH) {
+        for (let x = ox - tileW; x < w; x += tileW) {
+          ctx.drawImage(tile, x, y);
+        }
+      }
+      ctx.restore();
+    };
+    layer(imgs.cloudsB && imgs.cloudsB.img, 900, 450, 0.10, 3, 0.6);
+    layer(imgs.cloudsA && imgs.cloudsA.img, 1500, 750, 0.22, 7, 0.95);
+  }
+
+  // ------------------------------------------------------------------
   // polygon containment tree (for correct ground fill with holes)
   // ------------------------------------------------------------------
   function isSub(v, outer) {
@@ -637,21 +716,16 @@ EM.Render2 = (function () {
       const vw = w / s, vh = h / s;
       const vx = camSnap.x - vw / 2, vy = camSnap.y - vh / 2;
 
-      // Sky/background texture: tiled continuously across the whole screen,
-      // world-anchored (no parallax). Works for ANY sky texture (sky.png,
-      // brick, stone, ground-as-sky). Drawn here (not per-chunk) so there
-      // are never seams from chunk boundaries cutting the tile.
-      const sky = imgs[level.sky] || imgs["sky"];
+      // Sky/background. Levels can use a ground-style material
+      // ("ground", "brick", "stone1"...) as their backdrop: those are 48 px/m
+      // textures tiled world-anchored and drawn 2x larger on a 96 px/m screen.
+      // The default "sky" (and unknown names falling back to it) uses the
+      // procedural realistic sky with drifting parallax clouds instead.
+      const isGroundLike = RE_SKY_GROUND.test(level.sky);
+      const sky = (isGroundLike && imgs[level.sky]) || null;
       if (sky) {
-        // The level can use a *ground-style material* (e.g. "ground", "brick",
-        // "stone1") as its sky. Those are 48 px/m textures, so on a 96 px/m
-        // screen they must be drawn 2x larger — otherwise the pattern comes
-        // out twice as small/dense as the real game. A real sky picture
-        // (sky.png etc.) is a full-screen backdrop and is drawn 1:1.
         const tw = sky.img.width, th = sky.img.height;
-        const isGroundLike = RE_SKY_GROUND.test(level.sky);
-        // Screen-space size: 48 px/m materials are drawn twice as large at 96.
-        const sMul = isGroundLike ? s / 48 : 1;
+        const sMul = s / 48;
         const stw = tw * sMul, sth = th * sMul;
         // world-anchored phase: left/top of the view in screen px, mod tile
         const offsX = mod(Math.round(vx * s), stw);
@@ -664,11 +738,13 @@ EM.Render2 = (function () {
           // Pattern origin at the same device position as the original tile
           // loop (image pixel 0 at -offs), so the sky stays world-anchored.
           ctx.translate(-offsX, -offsY);
-          if (sMul !== 1) ctx.scale(sMul, sMul);
+          ctx.scale(sMul, sMul);
           ctx.fillStyle = pat;
           ctx.fillRect(offsX / sMul, offsY / sMul, w / sMul, h / sMul);
           ctx.restore();
         }
+      } else {
+        drawProceduralSky(ctx, camSnap, s, w, h, imgs);
       }
 
       // Static level content (ground, grass, ground/unclipped/sky pictures).
