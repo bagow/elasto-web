@@ -383,8 +383,9 @@ EM.Main = (function () {
       reset(game);
       game.imgs = game._art.imgs;
       const oldRenderer = game.levelRenderer;
-      game.levelRenderer = new EM.Render2.LevelRenderer(lev, game._art.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
+      game.levelRenderer = null;
       if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
+      game.levelRenderer = new EM.Render2.LevelRenderer(lev, game._art.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
       game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
       return lev.name;
     } catch (e) { console.warn("loadLevelByUrl failed:", url, e); return null; }
@@ -435,7 +436,11 @@ EM.Main = (function () {
       reset(game); // recreates motor, places at start, clears input/status
       trackLevelStart();
       game.imgs = game._art.imgs;
+      // Free the previous level's tiles BEFORE allocating the new grid so
+      // the two bakes never compete for GPU/canvas memory.
       const oldRenderer = game.levelRenderer;
+      game.levelRenderer = null;
+      if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
       game.levelRenderer = new EM.Render2.LevelRenderer(
         lev,
         game._art.imgs,
@@ -445,7 +450,6 @@ EM.Main = (function () {
         undefined,
         (p) => { if (gen === _levelLoadGen) game.loadProgress = p; }
       );
-      if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
       await game.levelRenderer.ready;
       if (gen !== _levelLoadGen) return null; // superseded while rendering
       game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
@@ -799,8 +803,9 @@ EM.Main = (function () {
         game.imgs = game._art ? game._art.imgs : null;
         if (game.imgs) {
           const oldRenderer = game.levelRenderer;
-          game.levelRenderer = new EM.Render2.LevelRenderer(tut, game.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
+          game.levelRenderer = null;
           if (oldRenderer && oldRenderer.dispose) oldRenderer.dispose();
+          game.levelRenderer = new EM.Render2.LevelRenderer(tut, game.imgs, game._art.picts, game._art.grassUps, game._art.grassDowns);
         }
         game.cam = { x: game.motor.bike.r.x, y: game.motor.bike.r.y };
       }

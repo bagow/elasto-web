@@ -325,7 +325,9 @@ EM.Render2 = (function () {
         cx.fillStyle = "#FF0000";
         cx.fillRect(0, 0, 1, 1);
         const px = cx.getImageData(0, 0, 1, 1).data;
-        if (px[0] === 255) {
+        // Pigment readback is not bit-exact on every GPU/color profile
+        // (e.g. 254 instead of 255 for #FF0000): accept any opaque red.
+        if (px[0] > 200 && px[1] < 80 && px[3] > 200) {
           cx.clearRect(0, 0, 1, 1); // remove the probe pixel
           return { canvas: c, ctx: cx, ci, cj, w, h };
         }
